@@ -1,0 +1,651 @@
+#!/usr/bin/env python3
+"""
+C64-WIFI-MODEM-EMU - a tcpser-style Wi-Fi modem card emulator.
+
+The retro computer (or an emulator such as VICE with its RS-232 interface
+pointed at this TCP port) talks to this program as if it were the serial
+line of a Wi-Fi modem card. AT commands are handled locally; ATD opens an
+outgoing TCP connection and relays data both ways, paced at the set baud.
+
+Commands
+  AT                      OK
+  ATI  ATI2 ATI3 ATI6     ident / IP / access point / MAC
+  ATW                     list Wi-Fi networks (wifi_list.txt)
+  ATW"SSID,PASSWORD"      join a network (ATW"SSID" for an open one)
+  ATW0                    leave the network
+  ATDT host[:port]        dial (also ATD / ATDP, "quoted" hosts, phonebook numbers)
+  +++  (1 s silence)      back to command mode, the call stays up
+  ATO                     back to the call
+  ATH                     hang up
+  ATZ  AT&F               hang up and reset settings
+  ATE0/1 ATV0/1 ATQ0/1    echo / word results / quiet
+  ATR0/1                  line ending CR / CRLF
+  AT&P0/1                 PETSCII off/on for the modem's own messages
+  A/                      repeat last command
+Several commands can share one line, e.g. ATE0V1Q0.
+"""
+import argparse
+import hashlib
+import os
+import select
+import socket
+import time
+
+WIFI_LIST_FILE = "wifi_list.txt"
+DEFAULT_PHONEBOOK_FILE = "phonebook.txt"
+VERSION = "C64-WIFI-MODEM-EMU V1.1.0"
+
+GUARD_TIME = 1.0  # S12: silence needed before and after "+++"
+RESULT_CODES = {"OK": 0, "CONNECT": 1, "RING": 2, "NO CARRIER": 3,
+                "ERROR": 4, "BUSY": 7, "NO ANSWER": 8}
+# Accepted and ignored, so common terminal init strings don't fail.
+IGNORED_COMMANDS = set("BCLMNXY")
+IGNORED_AMP = set("CDKSW")
+
+# Telnet protocol bytes
+IAC, DONT, DO, WONT, WILL, SB, SE = 255, 254, 253, 252, 251, 250, 240
+OPT_ECHO, OPT_SGA = 1, 3
+
+
+def create_default_files():
+    if not os.path.exists(WIFI_LIST_FILE):
+        with open(WIFI_LIST_FILE, "w") as f:
+            f.write("HOME,-55,*\nBBS1,-62,*\nPUBLIC,-80,\n")
+    if not os.path.exists(DEFAULT_PHONEBOOK_FILE):
+        with open(DEFAULT_PHONEBOOK_FILE, "w") as f:
+            f.write("1234567=bbs.diskshop.ca:23\n7654321=towel.blinkenlights.nl:23\n")
+
+
+def get_local_ip():
+    """The machine's active local IP address."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("10.255.255.255", 1))
+        return s.getsockname()[0]
+    except OSError:
+        return "0.0.0.0"
+    finally:
+        s.close()
+
+
+def get_mac_address():
+    """A stable fake ESP-style MAC address derived from the host name."""
+    h = hashlib.md5(socket.gethostname().encode()).hexdigest()
+    return ":".join(h[i:i + 2] for i in range(0, 12, 2)).upper()
+
+
+def ascii_to_petscii(data):
+    out = bytearray()
+    for b in data:
+        if 65 <= b <= 90:      # ASCII upper -> PETSCII shifted (upper in lowercase charset)
+            out.append(b + 128)
+        elif 97 <= b <= 122:   # ASCII lower -> PETSCII unshifted
+            out.append(b - 32)
+        else:
+            out.append(b)
+    return bytes(out)
+
+
+def petscii_to_ascii_byte(b):
+    if 193 <= b <= 218:        # PETSCII shifted -> ASCII uppercase
+        return b - 128
+    if 65 <= b <= 90:          # PETSCII unshifted -> ASCII lowercase
+        return b + 32
+    return b
+
+
+class Throttle:
+    """Paces output at about baud/10 bytes per second, in small batches."""
+
+    def __init__(self, baud):
+        self.cps = baud / 10.0 if baud > 0 else 0.0
+        self.batch = max(1, int(self.cps * 0.05)) if self.cps else 4096
+        self.next_free = time.monotonic()
+
+    def send(self, sock, data):
+        if not self.cps:
+            sock.sendall(data)
+            return
+        for i in range(0, len(data), self.batch):
+            part = data[i:i + self.batch]
+            now = time.monotonic()
+            if self.next_free > now:
+                time.sleep(self.next_free - now)
+            else:
+                self.next_free = now
+            sock.sendall(part)
+            self.next_free += len(part) / self.cps
+
+
+class TelnetFilter:
+    """Strips telnet commands from the remote stream and refuses most options."""
+
+    def __init__(self):
+        self.state = 0
+        self.verb = 0
+        self.answered = set()
+
+    def feed(self, data):
+        out, reply = bytearray(), bytearray()
+        for b in data:
+            if self.state == 0:
+                if b == IAC:
+                    self.state = 1
+                else:
+                    out.append(b)
+            elif self.state == 1:
+                if b == IAC:
+                    out.append(IAC)
+                    self.state = 0
+                elif b in (DO, DONT, WILL, WONT):
+                    self.verb = b
+                    self.state = 2
+                elif b == SB:
+                    self.state = 3
+                else:
+                    self.state = 0
+            elif self.state == 2:
+                self.state = 0
+                if (self.verb, b) in self.answered:
+                    continue
+                self.answered.add((self.verb, b))
+                if self.verb == DO:
+                    reply += bytes([IAC, WILL if b == OPT_SGA else WONT, b])
+                elif self.verb == WILL:
+                    reply += bytes([IAC, DO if b in (OPT_ECHO, OPT_SGA) else DONT, b])
+            elif self.state == 3:
+                if b == IAC:
+                    self.state = 4
+            elif self.state == 4:
+                self.state = 0 if b == SE else 3
+        return bytes(out), bytes(reply)
+
+
+class WiFiModem:
+    def __init__(self, args):
+        self.baud = args.s
+        self.connect_timeout = args.timeout
+        self.telnet_mode = args.telnet
+        self.trace = open(args.trace, "ab") if args.trace else None
+        self.throttle = Throttle(self.baud)
+        self.read_size = self.throttle.batch * 2 if self.throttle.cps else 4096
+
+        self.phonebook = {}
+        self.load_phonebook(args.n or [])
+
+        # Wi-Fi state survives client reconnects, like a powered-on card.
+        self.wifi_connected = bool(args.ssid)
+        self.current_ssid = args.ssid or ""
+
+        self.client = None
+        self.remote = None
+        self.telnet = None
+        self.data_mode = False
+        self.cmdbuf = bytearray()
+        self.last_cmd = ""
+        self.plus_count = 0
+        self.last_rx = 0.0
+        self.reset_settings()
+
+    # ---------- setup ----------
+
+    def reset_settings(self):
+        self.echo = True
+        self.verbose = True
+        self.quiet = False
+        self.line_end = b"\r\n"
+        self.petscii = False
+
+    def load_phonebook(self, entries):
+        files = [e[1:] if e.startswith("@") else e for e in entries if "=" not in e]
+        if not entries:
+            files = [DEFAULT_PHONEBOOK_FILE]
+        for path in files:
+            if not os.path.exists(path):
+                print(f"[-] Phonebook {path} not found")
+                continue
+            with open(path) as f:
+                for line in f:
+                    self.add_phonebook_entry(line)
+        for e in entries:
+            if "=" in e:
+                self.add_phonebook_entry(e)
+        print(f"[*] Loaded {len(self.phonebook)} phonebook entries")
+
+    def add_phonebook_entry(self, line):
+        line = line.strip()
+        if "=" in line and not line.startswith("#"):
+            num, target = line.split("=", 1)
+            self.phonebook[num.strip()] = target.strip()
+
+    def ip(self):
+        return get_local_ip() if self.wifi_connected else "0.0.0.0"
+
+    @staticmethod
+    def read_wifi_list():
+        nets = []
+        if os.path.exists(WIFI_LIST_FILE):
+            with open(WIFI_LIST_FILE) as f:
+                for line in f:
+                    parts = [p.strip() for p in line.strip().split(",")]
+                    if len(parts) >= 2 and parts[0]:
+                        nets.append((parts[0], parts[1], parts[2] if len(parts) > 2 else ""))
+        return nets
+
+    # ---------- output to the retro machine ----------
+
+    def send_raw(self, data):
+        if self.petscii:
+            data = ascii_to_petscii(data)
+        self.throttle.send(self.client, data)
+
+    def send_info(self, lines):
+        le = self.line_end
+        text = le.join(l.encode("ascii", "replace") for l in lines)
+        self.send_raw(le + text + le)
+
+    def result(self, name):
+        if self.quiet:
+            return
+        if self.verbose:
+            self.send_raw(self.line_end + name.encode() + self.line_end)
+        else:
+            self.send_raw(f"{RESULT_CODES.get(name, 4)}\r".encode())
+
+    # ---------- command mode ----------
+
+    def command_byte(self, raw):
+        b = petscii_to_ascii_byte(raw) if self.petscii else raw
+        if b in (8, 127) or (self.petscii and raw == 20):  # BS, DEL, C64 INST/DEL
+            if self.cmdbuf:
+                self.cmdbuf.pop()
+                if self.echo:
+                    self.client.sendall(bytes([raw]) if self.petscii else b"\x08 \x08")
+            return
+        if b == 13:
+            if self.echo:
+                self.client.sendall(bytes([raw]))
+            line = self.cmdbuf.decode("ascii", "ignore").strip()
+            self.cmdbuf.clear()
+            if line:
+                self.execute(line)
+            return
+        if b < 32 or b > 126:
+            return
+        if self.echo:
+            self.client.sendall(bytes([raw]))
+        self.cmdbuf.append(b)
+        if bytes(self.cmdbuf).upper() == b"A/":
+            self.cmdbuf.clear()
+            if self.echo:
+                self.client.sendall(b"\r")
+            if self.last_cmd:
+                self.execute(self.last_cmd)
+            else:
+                self.result("ERROR")
+
+    def execute(self, line):
+        print(f"[CMD] {line}")
+        if line[:2].upper() != "AT":
+            self.result("ERROR")
+            return
+        self.last_cmd = line
+        s, i = line[2:], 0
+        while i < len(s):
+            ch = s[i].upper()
+            i += 1
+            if ch == " ":
+                continue
+            if ch == "D":                      # rest of the line is the number
+                self.dial(s[i:])
+                return
+            if ch == "W":
+                self.wifi_command(s[i:])
+                return
+            if ch == "&":
+                if i >= len(s):
+                    self.result("ERROR")
+                    return
+                ch = "&" + s[i].upper()
+                i += 1
+            if ch == "S":                      # Sn=v / Sn? accepted, not stored
+                while i < len(s) and (s[i].isdigit() or s[i] in "=?"):
+                    i += 1
+                continue
+            j = i
+            while j < len(s) and s[j].isdigit():
+                j += 1
+            n = int(s[i:j]) if j > i else None
+            i = j
+            stop = self.apply(ch, n)
+            if stop is not None:
+                if stop:
+                    self.result(stop)
+                return
+        self.result("OK")
+
+    def apply(self, ch, n):
+        """Run one command. Returns None to keep going, or a result that ends the line."""
+        v = n or 0
+        if ch == "E":
+            self.echo = bool(v)
+        elif ch == "V":
+            self.verbose = bool(v)
+        elif ch == "Q":
+            self.quiet = bool(v)
+        elif ch == "R":
+            self.line_end = b"\r" if v == 0 else b"\r\n"
+        elif ch == "&P":
+            self.petscii = n is None or n == 1
+        elif ch == "H":
+            if v == 0:
+                self.hang_up()
+        elif ch in ("Z", "&F"):
+            self.hang_up()
+            self.reset_settings()
+        elif ch == "I":
+            return self.info(v)
+        elif ch == "O":
+            if not self.remote:
+                return "NO CARRIER"
+            self.data_mode = True
+            self.plus_count = 0
+            self.last_rx = time.monotonic()
+            return "CONNECT"
+        elif ch in IGNORED_COMMANDS or (ch.startswith("&") and ch[1] in IGNORED_AMP):
+            pass
+        else:
+            return "ERROR"
+        return None
+
+    def info(self, n):
+        if n == 0:
+            wifi = f"CONNECTED ({self.current_ssid})" if self.wifi_connected else "DISCONNECTED"
+            self.send_info([VERSION, f"WIFI: {wifi}", f"IP: {self.ip()}"])
+        elif n == 2:
+            self.send_info([f"IP: {self.ip()}"])
+        elif n == 3:
+            self.send_info([f"CONNECTED TO AP: {self.current_ssid}" if self.wifi_connected
+                            else "NOT CONNECTED (IP UNASSIGNED)"])
+        elif n == 6:
+            self.send_info([f"MAC: {get_mac_address()}"])
+        else:
+            return "ERROR"
+        return None
+
+    def wifi_command(self, rest):
+        rest = rest.strip()
+        if not rest:
+            nets = self.read_wifi_list()
+            if nets:
+                self.send_info([f"{ssid} RSSI:{rssi} {enc}".rstrip() for ssid, rssi, enc in nets])
+            self.result("OK")
+        elif rest == "0":
+            self.hang_up()
+            self.wifi_connected = False
+            self.current_ssid = ""
+            self.result("OK")
+        elif rest.startswith('"') and rest.count('"') >= 2:
+            # ATW"SSID,PASSWORD" (also ATW"SSID" for open networks).
+            # The first comma separates SSID and password, so the password
+            # may contain commas.
+            inner = rest[1:rest.rfind('"')]
+            ssid, _, password = inner.partition(",")
+            ssid = ssid.strip()
+            if not ssid:
+                self.result("ERROR")
+                return
+            nets = {n[0]: n for n in self.read_wifi_list()}
+            if nets and ssid not in nets:
+                self.send_info(["NETWORK NOT FOUND"])
+                self.result("ERROR")
+                return
+            if ssid in nets and nets[ssid][2] == "*" and not password:
+                self.send_info(["PASSWORD REQUIRED"])
+                self.result("ERROR")
+                return
+            self.hang_up()
+            self.send_info([f"CONNECTING TO {ssid}..."])
+            time.sleep(1)
+            self.current_ssid = ssid
+            self.wifi_connected = True
+            self.send_info([f"CONNECTED (IP: {self.ip()})"])
+            self.result("OK")
+        else:
+            self.result("ERROR")
+
+    # ---------- dialling ----------
+
+    def resolve(self, target):
+        """Turn a dial string into (host, port, used_modifier) or None.
+
+        Hayes allows one T/P modifier before the number, so "ATDTtelehack.com"
+        means host telehack.com. "ATDtelehack.com" is ambiguous; the modifier
+        reading is tried first and the literal one if that doesn't resolve.
+        Quote the host (ATD"telehack.com") to skip the guessing.
+        """
+        target = target.strip().rstrip(";").strip()
+        candidates = []
+        if target[:1].upper() in ("T", "P"):
+            candidates.append((target[1:].strip(), True))
+        candidates.append((target, False))
+        for cand, modifier in candidates:
+            cand = cand.strip('"').strip()
+            if not cand:
+                continue
+            if cand in self.phonebook:
+                cand = self.phonebook[cand]
+            elif cand.isdigit():
+                continue                   # unknown phone number
+            host, port = cand, 23
+            if ":" in cand:
+                host, port_str = cand.rsplit(":", 1)
+                if not port_str.isdigit():
+                    continue
+                port = int(port_str)
+            try:
+                socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            except (socket.gaierror, UnicodeError):
+                continue
+            return host, port, modifier
+        return None
+
+    def dial(self, rest):
+        if self.remote:
+            self.result("ERROR")
+            return
+        if not self.wifi_connected:
+            self.result("NO CARRIER")
+            return
+        found = self.resolve(rest)
+        if not found:
+            print(f"[-] Cannot resolve dial string {rest!r}")
+            self.result("NO CARRIER")
+            return
+        host, port, modifier = found
+        if modifier and rest.strip()[:1].upper() == "P":
+            self.petscii = True            # ATDP: modem messages in PETSCII
+        self.send_info([f"DIALING {host}:{port}..."])
+        try:
+            self.remote = socket.create_connection((host, port), timeout=self.connect_timeout)
+            self.remote.settimeout(None)
+        except OSError as e:
+            print(f"[-] Connection failed to {host}:{port} -> {e}")
+            self.remote = None
+            self.result("NO CARRIER")
+            return
+        use_telnet = self.telnet_mode == "on" or (self.telnet_mode == "auto" and port == 23)
+        self.telnet = TelnetFilter() if use_telnet else None
+        self.data_mode = True
+        self.plus_count = 0
+        self.last_rx = time.monotonic()
+        print(f"[+] Connected to {host}:{port}" + (" (telnet)" if use_telnet else ""))
+        self.result("CONNECT")
+
+    def hang_up(self):
+        if self.remote:
+            try:
+                self.remote.close()
+            except OSError:
+                pass
+            self.remote = None
+            print("[*] Hung up")
+        self.telnet = None
+        self.data_mode = False
+        self.plus_count = 0
+
+    # ---------- data mode ----------
+
+    def client_data(self, data, now):
+        """Relay client bytes to the remote host, watching for a guarded '+++'."""
+        out = bytearray()
+        for idx, b in enumerate(data):
+            guard_ok = self.plus_count > 0 or (idx == 0 and now - self.last_rx >= GUARD_TIME)
+            if b == 43 and self.plus_count < 3 and guard_ok:
+                self.plus_count += 1
+                continue
+            if self.plus_count:
+                out += b"+" * self.plus_count
+                self.plus_count = 0
+            out.append(b)
+        self.last_rx = now
+        if out:
+            self.to_remote(bytes(out))
+
+    def check_escape(self, now):
+        if self.plus_count and now - self.last_rx >= GUARD_TIME:
+            count, self.plus_count = self.plus_count, 0
+            if count == 3:
+                print("[*] Escape sequence, command mode (call kept, ATO resumes)")
+                self.data_mode = False
+                self.result("OK")
+            else:
+                self.to_remote(b"+" * count)
+
+    def to_remote(self, data):
+        if self.telnet:
+            data = data.replace(b"\xff", b"\xff\xff")
+        try:
+            self.remote.sendall(data)
+        except OSError:
+            self.hang_up()
+            self.result("NO CARRIER")
+
+    def remote_data(self):
+        try:
+            data = self.remote.recv(self.read_size)
+        except OSError:
+            data = b""
+        if not data:
+            print("[*] Remote host closed connection.")
+            self.hang_up()
+            self.result("NO CARRIER")
+            return
+        if self.trace:
+            self.trace.write(data)
+            self.trace.flush()
+        if self.telnet:
+            data, reply = self.telnet.feed(data)
+            if reply:
+                try:
+                    self.remote.sendall(reply)
+                except OSError:
+                    pass
+        if data:
+            self.throttle.send(self.client, data)
+
+    # ---------- server ----------
+
+    def run_session(self, client, server):
+        self.client = client
+        self.cmdbuf.clear()
+        self.data_mode = False
+        wifi = self.current_ssid if self.wifi_connected else "NOT CONNECTED"
+        self.send_info([f"{VERSION} (ESP8266)",
+                        f"BAUD: {self.baud} | WIFI: {wifi} | IP: {self.ip()}",
+                        "READY"])
+        while True:
+            watch = [client, server]
+            if self.remote and self.data_mode:
+                watch.append(self.remote)
+            readable, _, _ = select.select(watch, [], [], 0.05)
+            now = time.monotonic()
+            if server in readable:             # the card has only one serial port
+                other, addr = server.accept()
+                print(f"[-] Rejected {addr}: busy")
+                try:
+                    other.sendall(b"\r\nBUSY\r\n")
+                finally:
+                    other.close()
+            if client in readable:
+                data = client.recv(1024)
+                if not data:
+                    break
+                for k, b in enumerate(data):
+                    if self.data_mode:
+                        self.client_data(data[k:], now)
+                        break
+                    self.command_byte(b)
+            if self.remote and self.data_mode and self.remote in readable:
+                self.remote_data()
+            if self.data_mode:
+                self.check_escape(time.monotonic())
+
+    def serve(self, bind, port):
+        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        if os.name != "nt":  # on Windows SO_REUSEADDR lets two programs share the port
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind((bind, port))
+        server.listen(4)
+        server.settimeout(1.0)  # lets Ctrl+C work on Windows
+        print(f"[*] {VERSION} listening on {bind}:{port}, {self.baud} baud, "
+              f"Wi-Fi: {self.current_ssid or 'not connected'}")
+        if self.trace:
+            print(f"[*] Remote stream trace -> {self.trace.name}")
+        try:
+            while True:
+                try:
+                    client, addr = server.accept()
+                except socket.timeout:
+                    continue
+                print(f"[+] Connection accepted from {addr}")
+                client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                try:
+                    self.run_session(client, server)
+                except OSError as e:
+                    print(f"[-] Session error: {e}")
+                finally:
+                    self.hang_up()
+                    client.close()
+                    self.client = None
+                    print(f"[-] Connection closed for {addr}")
+        except KeyboardInterrupt:
+            print("\n[*] Shutting down...")
+        finally:
+            self.hang_up()
+            server.close()
+            if self.trace:
+                self.trace.close()
+
+
+def main():
+    p = argparse.ArgumentParser(description="tcpser-style Wi-Fi modem emulator for retro computers")
+    p.add_argument("-v", type=int, default=25232, help="TCP port the retro machine connects to (default 25232)")
+    p.add_argument("-s", type=int, default=1200, help="Baud rate to pace output at (0 = unlimited)")
+    p.add_argument("--bind", default="127.0.0.1",
+                   help="Address to listen on (default 127.0.0.1; 0.0.0.0 exposes the relay to your network)")
+    p.add_argument("--ssid", help="Start already joined to this Wi-Fi SSID")
+    p.add_argument("-n", action="append",
+                   help="Phonebook: @file, or number=host:port (can repeat). Default: phonebook.txt")
+    p.add_argument("--timeout", type=float, default=5.0, help="Dial timeout in seconds (default 5)")
+    p.add_argument("--telnet", choices=["auto", "on", "off"], default="auto",
+                   help="Telnet negotiation: auto = only for port 23 (default)")
+    p.add_argument("--trace", help="Append the raw remote stream to this file")
+    args = p.parse_args()
+
+    create_default_files()
+    WiFiModem(args).serve(args.bind, args.v)
+
+
+if __name__ == "__main__":
+    main()
