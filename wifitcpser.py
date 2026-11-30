@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """
-C64-WIFI-MODEM-EMU - a tcpser-style Wi-Fi modem card emulator.
+C64-WIFI-MODEM-EMU - a tcpser-style Commodore 64 Wi-Fi modem card emulator.
+
+This program emulates a C64 Wi-Fi modem card with a Zimodem-compatible
+firmware interface for Hayes-style AT commands. It implements a practical
+subset of that command interface; it is not the original Zimodem firmware.
 
 The retro computer (or an emulator such as VICE with its RS-232 interface
 pointed at this TCP port) talks to this program as if it were the serial
@@ -33,7 +37,7 @@ import time
 
 WIFI_LIST_FILE = "wifi_list.txt"
 DEFAULT_PHONEBOOK_FILE = "phonebook.txt"
-VERSION = "C64-WIFI-MODEM-EMU V1.1.0"
+VERSION = "C64-WIFI-MODEM-EMU V1.1.3"
 
 GUARD_TIME = 1.0  # S12: silence needed before and after "+++"
 RESULT_CODES = {"OK": 0, "CONNECT": 1, "RING": 2, "NO CARRIER": 3,
@@ -51,9 +55,6 @@ def create_default_files():
     if not os.path.exists(WIFI_LIST_FILE):
         with open(WIFI_LIST_FILE, "w") as f:
             f.write("HOME,-55,*\nBBS1,-62,*\nPUBLIC,-80,\n")
-    if not os.path.exists(DEFAULT_PHONEBOOK_FILE):
-        with open(DEFAULT_PHONEBOOK_FILE, "w") as f:
-            f.write("1234567=bbs.diskshop.ca:23\n7654321=towel.blinkenlights.nl:23\n")
 
 
 def get_local_ip():
@@ -77,7 +78,7 @@ def get_mac_address():
 def ascii_to_petscii(data):
     out = bytearray()
     for b in data:
-        if 65 <= b <= 90:      # ASCII upper -> PETSCII shifted (upper in lowercase charset)
+        if 65 <= b <= 90:      # ASCII upper -> PETSCII shifted
             out.append(b + 128)
         elif 97 <= b <= 122:   # ASCII lower -> PETSCII unshifted
             out.append(b - 32)
@@ -87,10 +88,10 @@ def ascii_to_petscii(data):
 
 
 def petscii_to_ascii_byte(b):
-    if 193 <= b <= 218:        # PETSCII shifted -> ASCII uppercase
-        return b - 128
-    if 65 <= b <= 90:          # PETSCII unshifted -> ASCII lowercase
-        return b + 32
+    if 193 <= b <= 218:        # PETSCII shifted -> ASCII lowercase
+        return b - 128 + 32
+    if 65 <= b <= 90:          # PETSCII unshifted -> ASCII uppercase
+        return b
     return b
 
 
@@ -118,7 +119,7 @@ class Throttle:
 
 
 class TelnetFilter:
-    """Strips telnet commands from the remote stream and refuses most options."""
+    """Filter Telnet control traffic while preserving the remote data stream."""
 
     def __init__(self):
         self.state = 0
@@ -166,6 +167,7 @@ class WiFiModem:
         self.baud = args.s
         self.connect_timeout = args.timeout
         self.telnet_mode = args.telnet
+        self.default_petscii = args.petscii
         self.trace = open(args.trace, "ab") if args.trace else None
         self.throttle = Throttle(self.baud)
         self.read_size = self.throttle.batch * 2 if self.throttle.cps else 4096
@@ -194,12 +196,10 @@ class WiFiModem:
         self.verbose = True
         self.quiet = False
         self.line_end = b"\r\n"
-        self.petscii = False
+        self.petscii = self.default_petscii
 
     def load_phonebook(self, entries):
         files = [e[1:] if e.startswith("@") else e for e in entries if "=" not in e]
-        if not entries:
-            files = [DEFAULT_PHONEBOOK_FILE]
         for path in files:
             if not os.path.exists(path):
                 print(f"[-] Phonebook {path} not found")
@@ -210,7 +210,8 @@ class WiFiModem:
         for e in entries:
             if "=" in e:
                 self.add_phonebook_entry(e)
-        print(f"[*] Loaded {len(self.phonebook)} phonebook entries")
+        if entries:
+            print(f"[*] Loaded {len(self.phonebook)} phonebook entries")
 
     def add_phonebook_entry(self, line):
         line = line.strip()
@@ -265,10 +266,11 @@ class WiFiModem:
         if b == 13:
             if self.echo:
                 self.client.sendall(bytes([raw]))
-            line = self.cmdbuf.decode("ascii", "ignore").strip()
+            raw_line = bytes(self.cmdbuf)
+            line = raw_line.decode("ascii", "ignore").strip()
             self.cmdbuf.clear()
             if line:
-                self.execute(line)
+                self.execute(line, raw_line)
             return
         if b < 32 or b > 126:
             return
@@ -280,12 +282,12 @@ class WiFiModem:
             if self.echo:
                 self.client.sendall(b"\r")
             if self.last_cmd:
-                self.execute(self.last_cmd)
+                self.execute(self.last_cmd, self.last_cmd.encode("ascii", "ignore"))
             else:
                 self.result("ERROR")
 
-    def execute(self, line):
-        print(f"[CMD] {line}")
+    def execute(self, line, raw_line):
+        print(f"[CMD] {raw_line.decode('ascii', errors='ignore')}")
         if line[:2].upper() != "AT":
             self.result("ERROR")
             return
@@ -296,7 +298,7 @@ class WiFiModem:
             i += 1
             if ch == " ":
                 continue
-            if ch == "D":                      # rest of the line is the number
+            if ch == "D":
                 self.dial(s[i:])
                 return
             if ch == "W":
@@ -308,7 +310,7 @@ class WiFiModem:
                     return
                 ch = "&" + s[i].upper()
                 i += 1
-            if ch == "S":                      # Sn=v / Sn? accepted, not stored
+            if ch == "S":
                 while i < len(s) and (s[i].isdigit() or s[i] in "=?"):
                     i += 1
                 continue
@@ -325,7 +327,6 @@ class WiFiModem:
         self.result("OK")
 
     def apply(self, ch, n):
-        """Run one command. Returns None to keep going, or a result that ends the line."""
         v = n or 0
         if ch == "E":
             self.echo = bool(v)
@@ -363,7 +364,7 @@ class WiFiModem:
             wifi = f"CONNECTED ({self.current_ssid})" if self.wifi_connected else "DISCONNECTED"
             self.send_info([VERSION, f"WIFI: {wifi}", f"IP: {self.ip()}"])
         elif n == 2:
-            self.send_info([f"IP: {self.ip()}"])
+            self.send_info([f"{self.ip()}"])
         elif n == 3:
             self.send_info([f"CONNECTED TO AP: {self.current_ssid}" if self.wifi_connected
                             else "NOT CONNECTED (IP UNASSIGNED)"])
@@ -386,9 +387,6 @@ class WiFiModem:
             self.current_ssid = ""
             self.result("OK")
         elif rest.startswith('"') and rest.count('"') >= 2:
-            # ATW"SSID,PASSWORD" (also ATW"SSID" for open networks).
-            # The first comma separates SSID and password, so the password
-            # may contain commas.
             inner = rest[1:rest.rfind('"')]
             ssid, _, password = inner.partition(",")
             ssid = ssid.strip()
@@ -417,13 +415,6 @@ class WiFiModem:
     # ---------- dialling ----------
 
     def resolve(self, target):
-        """Turn a dial string into (host, port, used_modifier) or None.
-
-        Hayes allows one T/P modifier before the number, so "ATDTtelehack.com"
-        means host telehack.com. "ATDtelehack.com" is ambiguous; the modifier
-        reading is tried first and the literal one if that doesn't resolve.
-        Quote the host (ATD"telehack.com") to skip the guessing.
-        """
         target = target.strip().rstrip(";").strip()
         candidates = []
         if target[:1].upper() in ("T", "P"):
@@ -436,7 +427,7 @@ class WiFiModem:
             if cand in self.phonebook:
                 cand = self.phonebook[cand]
             elif cand.isdigit():
-                continue                   # unknown phone number
+                continue
             host, port = cand, 23
             if ":" in cand:
                 host, port_str = cand.rsplit(":", 1)
@@ -464,7 +455,7 @@ class WiFiModem:
             return
         host, port, modifier = found
         if modifier and rest.strip()[:1].upper() == "P":
-            self.petscii = True            # ATDP: modem messages in PETSCII
+            self.petscii = True
         self.send_info([f"DIALING {host}:{port}..."])
         try:
             self.remote = socket.create_connection((host, port), timeout=self.connect_timeout)
@@ -497,7 +488,6 @@ class WiFiModem:
     # ---------- data mode ----------
 
     def client_data(self, data, now):
-        """Relay client bytes to the remote host, watching for a guarded '+++'."""
         out = bytearray()
         for idx, b in enumerate(data):
             guard_ok = self.plus_count > 0 or (idx == 0 and now - self.last_rx >= GUARD_TIME)
@@ -507,7 +497,7 @@ class WiFiModem:
             if self.plus_count:
                 out += b"+" * self.plus_count
                 self.plus_count = 0
-            out.append(b)
+            out.append(petscii_to_ascii_byte(b) if self.petscii else b)
         self.last_rx = now
         if out:
             self.to_remote(bytes(out))
@@ -552,6 +542,8 @@ class WiFiModem:
                 except OSError:
                     pass
         if data:
+            if self.petscii:
+                data = ascii_to_petscii(data)
             self.throttle.send(self.client, data)
 
     # ---------- server ----------
@@ -570,7 +562,7 @@ class WiFiModem:
                 watch.append(self.remote)
             readable, _, _ = select.select(watch, [], [], 0.05)
             now = time.monotonic()
-            if server in readable:             # the card has only one serial port
+            if server in readable:
                 other, addr = server.accept()
                 print(f"[-] Rejected {addr}: busy")
                 try:
@@ -593,11 +585,11 @@ class WiFiModem:
 
     def serve(self, bind, port):
         server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        if os.name != "nt":  # on Windows SO_REUSEADDR lets two programs share the port
+        if os.name != "nt":
             server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         server.bind((bind, port))
         server.listen(4)
-        server.settimeout(1.0)  # lets Ctrl+C work on Windows
+        server.settimeout(1.0)
         print(f"[*] {VERSION} listening on {bind}:{port}, {self.baud} baud, "
               f"Wi-Fi: {self.current_ssid or 'not connected'}")
         if self.trace:
@@ -635,8 +627,9 @@ def main():
     p.add_argument("--bind", default="127.0.0.1",
                    help="Address to listen on (default 127.0.0.1; 0.0.0.0 exposes the relay to your network)")
     p.add_argument("--ssid", help="Start already joined to this Wi-Fi SSID")
+    p.add_argument("--petscii", action="store_true", help="Set PETSCII mode as default on startup and resets")
     p.add_argument("-n", action="append",
-                   help="Phonebook: @file, or number=host:port (can repeat). Default: phonebook.txt")
+                   help="Opt in to phonebook: @file (or file), or number=host:port; can repeat. No phonebook is loaded by default")
     p.add_argument("--timeout", type=float, default=5.0, help="Dial timeout in seconds (default 5)")
     p.add_argument("--telnet", choices=["auto", "on", "off"], default="auto",
                    help="Telnet negotiation: auto = only for port 23 (default)")
