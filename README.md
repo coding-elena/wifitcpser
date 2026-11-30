@@ -1,81 +1,129 @@
 # C64 WiFi TCP Serial Emulator
 
-`wifitcpser.py` is a Python TCP modem emulator for Commodore 64 and Commodore
-128 terminal software. It presents a Hayes-compatible AT command interface,
-opens outgoing TCP connections, and relays data to and from retro-computer
-terminal programs or serial bridges such as VICE.
+`wifitcpser.py` is a Python TCP modem emulator for Commodore 64 and
+Commodore 128 terminal programs. It emulates the serial-facing behavior of a
+C64 WiFi modem card based on ESP8266/ESP01-style Zimodem firmware, while
+keeping the complete emulation inside a host process.
 
-The emulator supplies a simulated WiFi state and a file-based phonebook. It
-does not configure a physical WiFi modem or ESP8266/ESP01 device.
+It provides a useful subset of Hayes/Zimodem-compatible AT commands for
+outgoing TCP connections and is intended primarily for testing terminal
+software and BBS workflows under VICE or another retro-computer serial
+bridge.
 
-## Features
+This is not firmware for a physical ESP8266/ESP01 device. It does not scan or
+configure real access points, flash firmware, save persistent settings, or
+implement Zimodem listeners and connection IDs. WiFi and phonebook data are
+simulated by local files and command-line options.
 
-- Hayes-style AT command handling
-- Outgoing TCP dialing with automatic Telnet negotiation
-- Seven-digit phonebook entries
-- PETSCII command-mode input and output
-- Configurable output pacing for 1200, 2400, or higher baud approximations
-- Simulated WiFi network list and SSID state
-- Guarded `+++` escape sequence for returning to Command Mode
-- Optional remote-stream tracing
-- Compatible with VICE or other retro-computer TCP serial bridges
+## How It Works
+
+The retro computer connects to this process through a TCP serial bridge. VICE
+or another bridge presents that TCP connection as a serial/RS-232 device to
+the C64 or C128.
+
+```text
+C64/C128 terminal
+        |
+        | serial/RS-232
+        |
+VICE or serial bridge <--> TCP 127.0.0.1:25232 <--> wifitcpser.py
+                                                           |
+                                                           | TCP
+                                                           v
+                                                     Remote BBS/server
+```
+
+The emulator:
+
+- accepts one retro-computer TCP client;
+- handles AT commands locally;
+- maintains simulated WiFi state;
+- opens outgoing TCP connections;
+- relays bytes in both directions;
+- optionally filters Telnet negotiation;
+- optionally converts modem output and command input between ASCII and PETSCII.
+
+A second client is rejected with `BUSY`.
 
 ## Requirements
 
 - Python 3
-- Network access to any BBS or server you intend to dial
+- A terminal program or VICE serial/RS-232 bridge
+- Network access to the hosts you want to dial
 
-There are no third-party Python packages to install.
+The project has no third-party Python dependencies.
 
 ## Quick Start
 
-Run the emulator from the project directory:
+Start the emulator on the default local address and port:
 
 ```bash
 python3 wifitcpser.py
 ```
 
-By default it listens on `127.0.0.1:25232` at an output pace of 1200 baud.
-Configure your terminal bridge or emulator to connect to that address and port.
+The defaults are:
 
-To listen on all interfaces:
+| Setting | Default |
+| --- | --- |
+| Listen address | `127.0.0.1` |
+| Listen port | `25232` |
+| Output pace | `1200` baud |
+| WiFi state | disconnected |
+| Telnet handling | automatic for port 23 |
+| Phonebook | no entries are loaded automatically |
 
-```bash
-python3 wifitcpser.py --bind 0.0.0.0 -v 25232
+In VICE or your serial bridge, connect to:
+
+```text
+127.0.0.1:25232
 ```
 
-Only expose it to all interfaces on a trusted network.
+On startup the TCP client receives a banner similar to:
+
+```text
+C64-WIFI-MODEM-EMU V1.1.3 (ESP8266)
+BAUD: 1200 | WIFI: NOT CONNECTED | IP: 0.0.0.0
+READY
+```
+
+The emulator creates `wifi_list.txt` when it does not already exist. It does
+not create or load a phonebook unless one is supplied with `-n`.
 
 ## Command-Line Options
 
 | Option | Default | Description |
-| :--- | :--- | :--- |
-| `-v` | `25232` | TCP port for the retro-computer client |
-| `-s` | `1200` | Output pacing in baud; use `0` for unlimited pacing |
-| `--bind` | `127.0.0.1` | Interface on which to listen |
-| `--ssid` | None | Start connected to a simulated WiFi SSID |
-| `-n` | `phonebook.txt` | Repeatable phonebook file or inline entry |
-| `--timeout` | `5.0` | Outgoing TCP connection timeout |
-| `--telnet` | `auto` | Telnet mode: `auto`, `on`, or `off` |
-| `--trace` | None | Append received remote bytes to a file |
+| --- | --- | --- |
+| `-v PORT` | `25232` | TCP port for the retro-computer client |
+| `-s BAUD` | `1200` | Approximate outgoing byte rate; `0` disables pacing |
+| `--bind ADDRESS` | `127.0.0.1` | Interface to listen on |
+| `--ssid SSID` | none | Start connected to a simulated WiFi network |
+| `--petscii` | off | Enable PETSCII conversion at startup and after reset |
+| `-n SOURCE` | none | Repeatable phonebook file or inline entry |
+| `--timeout SEC` | `5.0` | Outgoing TCP connection timeout |
+| `--telnet MODE` | `auto` | `auto`, `on`, or `off` |
+| `--trace FILE` | none | Append received remote-stream bytes to a file |
 
 Examples:
 
 ```bash
-python3 wifitcpser.py -s 2400
+python3 wifitcpser.py
+python3 wifitcpser.py --bind 0.0.0.0 -v 25232 -s 2400
 python3 wifitcpser.py --ssid HOME
-python3 wifitcpser.py --telnet on --trace trace.log
+python3 wifitcpser.py --petscii -n @phonebook.txt
 python3 wifitcpser.py -n @phonebook.txt -n 99=example.com:6400
+python3 wifitcpser.py --telnet on --trace trace.log
 ```
 
-## Basic Usage
+Binding to `0.0.0.0` exposes the emulator to the network. Use it only on a
+trusted network.
 
-Connect a terminal or VICE serial bridge to the emulator. On startup it should
-display an emulator banner and `READY`.
+The `-s` value approximates serial output at the selected baud using
+`baud / 10` bytes per second. It does not change a real serial baud rate and
+cannot configure VICE or your terminal program.
 
-### WiFi
+## Simulated WiFi
 
-Edit `wifi_list.txt` to define simulated networks:
+WiFi networks are read from `wifi_list.txt` when the emulator starts:
 
 ```text
 SSID,RSSI,ENCRYPTED
@@ -89,8 +137,8 @@ BBS1,-62,*
 PUBLIC,-80,
 ```
 
-An `*` marks an encrypted network. The emulator requires a password for that
-entry but does not validate it.
+A final `*` marks an encrypted network. The password is required syntactically
+but is not validated.
 
 ```text
 ATW
@@ -101,22 +149,36 @@ ATI2
 ATW0
 ```
 
-### Phonebook
+The emulator reports `0.0.0.0` while disconnected and the host machine's active
+local IP address while connected. WiFi state remains active across
+retro-computer client disconnect/reconnect cycles within the same emulator
+process.
 
-The default `phonebook.txt` uses this format:
+## Phonebook
+
+Phonebook entries use this format:
 
 ```text
 number=host:port
 ```
 
-Examples:
+The project includes [phonebook.txt](phonebook.txt) as an example collection of
+C64 BBS addresses:
 
 ```text
-1=bbs.example.org:6400
-2=example.org
+1=13th.hoyvision.com:6400
+2=64vintageremixbbs.dyndns.org:6400
 ```
 
-Dial by number or by a direct host:
+Load a file by prefixing it with `@`, or supply entries directly:
+
+```bash
+python3 wifitcpser.py -n @phonebook.txt
+python3 wifitcpser.py -n 99=example.com:6400
+python3 wifitcpser.py -n @phonebook.txt -n 99=example.com:6400
+```
+
+Dial a listed number or a direct address:
 
 ```text
 ATD1
@@ -124,9 +186,72 @@ ATD"bbs.example.org:6400"
 ATD"example.org"
 ```
 
-If no port is specified, port `23` is used.
+If no port is supplied, port `23` is used.
 
-### Terminal and Result Settings
+## Supported AT Commands
+
+Commands are case-insensitive. E, V, Q, R, and &P values may be combined on one
+line, for example `ATE0V1Q0R0`.
+
+| Command | Behavior |
+| --- | --- |
+| `AT` | Return `OK` |
+| `A/` | Repeat the last AT command |
+| `+++` | Enter Command Mode after the guarded one-second escape sequence |
+| `ATI0` | Show version, WiFi state, and IP |
+| `ATI2` | Show the local IP address |
+| `ATI3` | Show the simulated SSID |
+| `ATI6` | Show a stable pseudo-MAC address |
+| `ATW` | List networks from `wifi_list.txt` |
+| `ATW"SSID,PASSWORD"` | Join an encrypted or open network |
+| `ATW"SSID"` | Join an open network |
+| `ATW0` | Disconnect simulated WiFi |
+| `ATDnumber` | Dial a phonebook entry |
+| `ATD"host[:port]"` | Dial a host and optional port |
+| `ATDT"host[:port]"` | Dial with Telnet handling enabled for this stream |
+| `ATDP"host[:port]"` | Dial and enable PETSCII output conversion |
+| `ATO` | Resume the open TCP connection in Stream Mode |
+| `ATH` / `ATH0` | Hang up |
+| `ATE0` / `ATE1` | Disable/enable command-mode echo |
+| `ATV0` / `ATV1` | Use numeric/verbose result codes |
+| `ATQ0` / `ATQ1` | Enable/suppress result codes |
+| `ATR0` | Use CR for modem-generated output |
+| `ATR1` | Use CRLF for modem-generated output |
+| `AT&P0` | Disable PETSCII conversion |
+| `AT&P1` | Enable PETSCII conversion |
+| `ATZ` / `AT&F` | Hang up and reset in-memory settings |
+
+`ATZ` and `AT&F` do not reload a saved card configuration. The emulator has no
+flash storage. WiFi state remains in process memory.
+
+### Result Codes
+
+| Value | Numeric | Verbose |
+| --- | ---: | --- |
+| OK | `0` | `OK` |
+| CONNECT | `1` | `CONNECT` |
+| RING | `2` | `RING` |
+| NO CARRIER | `3` | `NO CARRIER` |
+| ERROR | `4` | `ERROR` |
+| BUSY | `7` | `BUSY` |
+| NO ANSWER | `8` | `NO ANSWER` |
+
+Use `ATV0` for numeric codes or `ATV1` for words. `ATQ1` suppresses them.
+The emulator never generates `RING` or `NO ANSWER`.
+
+## PETSCII and Output Pacing
+
+The PETSCII option converts the emulator's ASCII modem messages and remote
+data into C64 character values. It is useful when a terminal program receives
+raw bytes over VICE.
+
+```text
+--petscii
+AT&P1
+AT&P0
+```
+
+For a typical C64 setup:
 
 ```text
 ATE1
@@ -136,108 +261,137 @@ ATQ0
 AT&P1
 ```
 
-- `E0/E1` controls command-mode echo.
-- `R0` sends CR-only modem output; `R1` sends CRLF.
-- `V0/V1` selects numeric or verbose result codes.
-- `Q0/Q1` enables or suppresses result codes.
-- `&P0/&P1` disables or enables PETSCII command-mode conversion.
+`ATR0` makes modem-generated output use CR. `ATR1` uses CRLF. These settings
+only affect emulator-generated responses, not data forwarded unchanged from
+the remote host.
 
-### Connect and Disconnect
+`-s 0` disables pacing. `-s 1200` and `-s 2400` approximate those output rates
+for VICE testing. The actual TCP transport is not a baud-constrained serial
+link.
+
+## Dialing and Stream Mode
+
+The emulator must be connected to WiFi before dialing:
 
 ```text
-ATDT"bbs.example.org:23"
+ATW"PUBLIC"
+ATD"example.com:6400"
 ```
 
-To return from Stream Mode to Command Mode:
+On success it sends `CONNECT` and enters Stream Mode. Bytes received from VICE
+are forwarded to the remote socket; remote bytes are sent back to VICE.
 
-1. Pause for one second.
+To leave Stream Mode without closing the connection:
+
+1. Wait at least one second with no transmitted data.
 2. Send `+++`.
-3. Pause for one second.
+3. Wait at least one second.
 
-The TCP connection remains open. Use `ATO` to resume it or `ATH` to hang up.
+The connection remains open:
 
-## Supported AT Commands
+```text
+ATO
+ATH
+```
 
-| Command | Description |
-| :--- | :--- |
-| `AT` | Return `OK` |
-| `A/` | Repeat the last AT command |
-| `+++` | Guarded return to Command Mode |
-| `ATI0` | Banner and WiFi status |
-| `ATI2` | Local IP address |
-| `ATI3` | Simulated SSID |
-| `ATI6` | Pseudo-MAC address |
-| `ATW` | List networks |
-| `ATW"SSID,PASSWORD"` | Join a simulated network |
-| `ATW0` | Disconnect WiFi |
-| `ATDhost[:port]` | Open a TCP connection |
-| `ATDT...` | Dial with Telnet handling |
-| `ATDP...` | Dial with PETSCII modem messages |
-| `ATO` | Resume Stream Mode |
-| `ATH` / `ATH0` | Hang up |
-| `ATE0` / `ATE1` | Disable/enable echo |
-| `ATV0` / `ATV1` | Numeric/verbose result codes |
-| `ATQ0` / `ATQ1` | Result codes on/off |
-| `ATR0` / `ATR1` | CR / CRLF output |
-| `AT&P0` / `AT&P1` | PETSCII command-mode messages off/on |
-| `ATZ` / `AT&F` | Hang up and reset in-memory settings |
-
-## Unsupported (WiFi Card) AT Commands
-
-The following commands are not implemented by this emulator and should not be
-assumed to configure a real ESP8266/ESP01 or Zimodem-compatible WiFi card:
-
-| Command | Unsupported function |
-| :--- | :--- |
-| `AT+CONFIG` | Interactive real-WiFi configuration menu |
-| `ATB*` | Real serial baud, parity, and stop-bit configuration |
-| `ATF*` | Hardware RTS/CTS or software XON/XOFF flow control |
-| `ATA*` / `ATN*` | Incoming TCP server listeners and ring/auto-answer behavior |
-| `ATC*` | Connection ID management and background connections |
-| `ATP*` | Runtime phonebook editing through AT commands |
-| `ATT*` / `ATL*` | Packet transmission and last-packet retransmission |
-| `AT&W` / `AT&L` | Saving or loading persistent flash configuration |
-| `AT&U*` | Firmware update and rollback |
-| `AT&H*` | Downloadable hardware help files |
-| `AT&T*` | Real NTP clock configuration |
-| `AT&G*` | HTTP file streaming |
-| `AT&S*` | Real network hostname or Telnet terminal-type configuration |
-| `AT&M*` / `AT&D*` | Packet mask-out and delimiter configuration |
-| `AT&Y*` | Hardware byte-level state-machine configuration |
-| `ATS46`-`ATS57` | DCD, CTS, RTS, RI, DTR, and DSR GPIO/polarity settings |
-| `ATS60` / `ATS61` | Listener restoration and network printer timeouts |
-
-Some of these commands are intentionally recognized and ignored by the
-parser for compatibility with common terminal initialization strings. That
-recognition does not implement the command's hardware behavior.
-
-Common initialization commands such as `ATB`, `ATC`, `ATF`, `ATL`, `ATM`,
-`ATN`, `ATX`, `ATY`, `AT&C`, `AT&D`, `AT&K`, `AT&S`, and `AT&W` are accepted
-and ignored so common terminal setup strings do not fail. They do not
-implement real hardware behavior.
+`ATO` resumes the connection. `ATH` or `ATH0` closes it.
 
 ## Telnet Handling
 
 With `--telnet auto`, Telnet negotiation is enabled only for port `23`.
-Use `--telnet on` to enable it for every connection or `--telnet off` to
-disable negotiation handling.
+Use `--telnet on` for every connection or `--telnet off` to pass Telnet bytes
+through.
 
-The emulator filters Telnet IAC sequences and negotiates Echo and SGA options
-with common BBS software.
+When enabled, the emulator:
+
+- removes Telnet IAC control sequences from received data;
+- negotiates Echo and Suppress Go Ahead;
+- escapes `IAC` bytes sent to the remote host.
+
+Use `--trace FILE` to append raw remote bytes before Telnet filtering. This is
+mainly useful for debugging terminal, VICE, or BBS protocol behavior.
 
 ## VICE Setup
 
-Point VICE's RS232 or serial bridge at:
+Run the emulator, then configure VICE's RS232 or serial/terminal bridge to
+connect to `127.0.0.1:25232`.
+
+For local testing:
 
 ```text
-127.0.0.1:25232
+Host: 127.0.0.1
+Port: 25232
 ```
 
-The default terminal baud setting on the emulator is `1200`, and output
-pacing can be changed with `-s`. If VICE or your terminal software has its own
-serial baud setting, configure it consistently with the setup you use.
+Configure the C64 terminal and VICE baud settings consistently with the test
+scenario. The emulator's `-s` option paces TCP output independently; it does
+not program VICE.
+
+In the terminal program, use CR-only modem output when appropriate, and load
+an initialization string such as:
+
+```text
+ATE1V1Q0R0
+```
+
+On a C64 that requires PETSCII conversion, use `--petscii` or send `AT&P1`.
+
+## Unsupported Zimodem Features
+
+This emulator implements a practical testing subset, not the full Zimodem
+firmware. It does not implement real hardware or all ESP8266/ESP01 modem
+behavior, including:
+
+| Feature | Status |
+| --- | --- |
+| Real WiFi scan/configuration and password validation | simulated only |
+| Persistent flash settings and firmware updates | unsupported |
+| Serial baud, data/parity/stop-bit configuration | unsupported; use `-s` |
+| RTS/CTS or XON/XOFF flow control | unsupported |
+| Incoming TCP listeners and auto-answer | unsupported |
+| Multiple connection IDs and background connections | unsupported |
+| Runtime phonebook editing with `ATP` | unsupported; use `-n` |
+| Packet transmission/retransmission (`ATT`, `ATL`) | unsupported |
+| NTP, HTTP file streaming, and hostname/Telnet terminal-type settings | unsupported |
+| Packet mask/delimiter or hardware state-machine configuration | unsupported |
+| GPIO/DCD/CTS/RTS/RI/DTR/DSR register settings | unsupported |
+
+For compatibility with common terminal initialization strings, the following
+command prefixes are recognized and ignored:
+
+```text
+ATB ATC ATF ATL ATM ATN ATX ATY
+AT&C AT&D AT&K AT&M AT&S AT&W
+```
+
+Ignoring these commands does not implement their Zimodem behavior. They are
+accepted mainly so a terminal can continue initialization and reveal which
+features require work in the emulator.
+
+## Tests
+
+Run the focused Telnet filter tests:
+
+```bash
+python3 -m unittest test_wifitcpser.py
+```
+
+The emulator can also be exercised with a local TCP echo server:
+
+```bash
+python3 -m http.server 8000
+python3 wifitcpser.py -n 1=127.0.0.1:8000
+```
+
+For a live relay test, connect VICE or a TCP client to port `25232`, join
+WiFi, and dial:
+
+```text
+ATW"PUBLIC"
+ATD1
+```
 
 ## Documentation
 
 - [Comprehensive emulator manual](doc/manual.md)
-- [C64-compatible modem guide](doc/c64_hayes_compatible_wifi_modem_guide.md)
+- [C64/Zimodem-compatible command guide](doc/c64_hayes_compatible_wifi_modem_guide.md)
