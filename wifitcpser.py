@@ -18,7 +18,8 @@ Commands
   ATW"SSID,PASSWORD"      join a network (ATW"SSID" for an open one)
   ATW0                    leave the network
   ATDT host[:port]        dial (also ATD / ATDP, "quoted" hosts, phonebook numbers)
-  +++  (1 s silence)      back to command mode, the call stays up
+  ATSn?, ATSn=v, ATSn     read or set S-registers (S0, S1, S2, S12, etc.)
+  +++  (S12 jiffies)      back to command mode, the call stays up
   ATO                     back to the call
   ATH                     hang up
   ATZ  AT&F               hang up and reset settings
@@ -37,9 +38,8 @@ import time
 
 WIFI_LIST_FILE = "wifi_list.txt"
 DEFAULT_PHONEBOOK_FILE = "phonebook.txt"
-VERSION = "C64-WIFI-MODEM-EMU V1.1.3"
+VERSION = "C64-WIFI-MODEM-EMU V1.1.4"
 
-GUARD_TIME = 1.0  # S12: silence needed before and after "+++"
 RESULT_CODES = {"OK": 0, "CONNECT": 1, "RING": 2, "NO CARRIER": 3,
                 "ERROR": 4, "BUSY": 7, "NO ANSWER": 8}
 # Accepted and ignored, so common terminal init strings don't fail.
@@ -185,6 +185,15 @@ class WiFiModem:
         self.data_mode = False
         self.cmdbuf = bytearray()
         self.last_cmd = ""
+        
+        # Escape sequence & S-Register tracking
+        self.s_registers = {
+            0: 0,           # S0: auto answer ring count (0 = disabled)
+            1: 0,           # S1: ring counter
+            2: ord('+'),    # S2: escape character (default '+')
+            12: 50          # S12: escape guard time in jiffies (50 * 20ms = 1 second)
+        }
+        self.last_accessed_register = 0
         self.plus_count = 0
         self.last_rx = 0.0
         self.reset_settings()
@@ -311,8 +320,16 @@ class WiFiModem:
                 ch = "&" + s[i].upper()
                 i += 1
             if ch == "S":
-                while i < len(s) and (s[i].isdigit() or s[i] in "=?"):
+                # Parse S-register command block (e.g., Sn, Sn?, Sn=v, or ?/= shortcuts)
+                sub = ""
+                while i < len(s) and s[i].upper() not in "AEVWQROHZD&":
+                    sub += s[i]
                     i += 1
+                res = self.handle_s_register(sub.strip())
+                if res is not None:
+                    if res != "OK":
+                        self.result(res)
+                    return
                 continue
             j = i
             while j < len(s) and s[j].isdigit():
@@ -325,6 +342,47 @@ class WiFiModem:
                     self.result(stop)
                 return
         self.result("OK")
+
+    def handle_s_register(self, sub: str) -> str:
+        """Handles ATSn, ATSn?, ATSn=v, AT=v, ATS?."""
+        if not sub:
+            # Just 'ATS' queries the last accessed register
+            reg = self.last_accessed_register
+            val = self.s_registers.get(reg, 0)
+            self.send_info([str(val)])
+            return "OK"
+
+        if "?" in sub:
+            reg_str = sub.replace("?", "")
+            reg = int(reg_str) if reg_str else self.last_accessed_register
+            self.last_accessed_register = reg
+            val = self.s_registers.get(reg, None)
+            if val is None:
+                return "ERROR"
+            self.send_info([str(val)])
+            return "OK"
+        elif "=" in sub:
+            parts = sub.split("=", 1)
+            reg_str = parts[0].strip()
+            try:
+                val = int(parts[1].strip())
+            except ValueError:
+                return "ERROR"
+            reg = int(reg_str) if reg_str else self.last_accessed_register
+            self.last_accessed_register = reg
+            if reg in self.s_registers:
+                self.s_registers[reg] = val
+                return "OK"
+            return "ERROR"
+        else:
+            try:
+                reg = int(sub)
+            except ValueError:
+                return "ERROR"
+            if reg not in self.s_registers:
+                return "ERROR"
+            self.last_accessed_register = reg
+            return "OK"
 
     def apply(self, ch, n):
         v = n or 0
@@ -489,13 +547,17 @@ class WiFiModem:
 
     def client_data(self, data, now):
         out = bytearray()
+        esc_char = self.s_registers.get(2, ord('+'))
+        jiffies = self.s_registers.get(12, 50)
+        guard_time = jiffies * 0.02  # 1 jiffy = 20ms
+
         for idx, b in enumerate(data):
-            guard_ok = self.plus_count > 0 or (idx == 0 and now - self.last_rx >= GUARD_TIME)
-            if b == 43 and self.plus_count < 3 and guard_ok:
+            guard_ok = self.plus_count > 0 or (idx == 0 and now - self.last_rx >= guard_time)
+            if b == esc_char and self.plus_count < 3 and guard_ok:
                 self.plus_count += 1
                 continue
             if self.plus_count:
-                out += b"+" * self.plus_count
+                out += bytes([esc_char]) * self.plus_count
                 self.plus_count = 0
             out.append(petscii_to_ascii_byte(b) if self.petscii else b)
         self.last_rx = now
@@ -503,14 +565,17 @@ class WiFiModem:
             self.to_remote(bytes(out))
 
     def check_escape(self, now):
-        if self.plus_count and now - self.last_rx >= GUARD_TIME:
+        jiffies = self.s_registers.get(12, 50)
+        guard_time = jiffies * 0.02
+        if self.plus_count and now - self.last_rx >= guard_time:
             count, self.plus_count = self.plus_count, 0
             if count == 3:
                 print("[*] Escape sequence, command mode (call kept, ATO resumes)")
                 self.data_mode = False
                 self.result("OK")
             else:
-                self.to_remote(b"+" * count)
+                esc_char = self.s_registers.get(2, ord('+'))
+                self.to_remote(bytes([esc_char]) * count)
 
     def to_remote(self, data):
         if self.telnet:
