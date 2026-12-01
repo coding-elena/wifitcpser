@@ -170,6 +170,9 @@ C64 BBS addresses:
 2=64vintageremixbbs.dyndns.org:6400
 ```
 
+The phonebook list is sourced from [C64 BBS List](https://www.c64bbslist.com/)
+and is provided for convenience. BBS availability and addresses may change.
+
 Load a file by prefixing it with `@`, or supply entries directly:
 
 ```bash
