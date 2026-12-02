@@ -26,8 +26,21 @@ Commands
   ATE0/1 ATV0/1 ATQ0/1    echo / word results / quiet
   ATR0/1                  line ending CR / CRLF
   AT&P0/1                 PETSCII off/on for the modem's own messages
+  ATF0-4  AT&K0-4         flow control (see below)
   A/                      repeat last command
 Several commands can share one line, e.g. ATE0V1Q0.
+
+Flow control, as Zimodem does it: ATF0 RTS/CTS, ATF1 XON/XOFF, ATF2/3
+packet modes, ATF4 none (the default); AT&K0-2 none, AT&K3 RTS/CTS, AT&K4
+XON/XOFF. The ATF setting applies to command mode. A call has its own: XON/XOFF
+only when dialled with the X modifier (ATDX), RTS/CTS with R or when ATF0 is
+set; and it replaces the ATF setting until it is changed again. With XON/XOFF,
+$13 from the machine (XOFF) holds everything the modem sends it, and $11 (XON)
+releases it: both are taken by the modem, never passed on (in PETSCII they are
+cursor down and HOME). While held, the remote host is not read, so TCP stops it.
+RTS/CTS is accepted and needs nothing here: a TCP serial line carries no RTS,
+but VICE stops reading its line while the machine's RTS is off, and the
+modem then waits to send, as a modem held by RTS does.
 """
 import argparse
 import hashlib
@@ -44,7 +57,12 @@ RESULT_CODES = {"OK": 0, "CONNECT": 1, "RING": 2, "NO CARRIER": 3,
                 "ERROR": 4, "BUSY": 7, "NO ANSWER": 8}
 # Accepted and ignored, so common terminal init strings don't fail.
 IGNORED_COMMANDS = set("BCLMNXY")
-IGNORED_AMP = set("CDKSW")
+IGNORED_AMP = set("CDSW")
+# Zimodem's FlowControlType values: ATFn sets n
+FCT_RTSCTS, FCT_NORMAL, FCT_AUTOOFF, FCT_MANUAL, FCT_DISABLED = range(5)
+XON, XOFF = 0x11, 0x13
+DIAL_MODIFIERS = ",EXPRTS+"   # Zimodem's ATD modifiers
+OUT_BUFSIZE = 4096            # Zimodem's serial output buffer
 
 # Telnet protocol bytes
 IAC, DONT, DO, WONT, WILL, SB, SE = 255, 254, 253, 252, 251, 250, 240
@@ -96,26 +114,32 @@ def petscii_to_ascii_byte(b):
 
 
 class Throttle:
-    """Paces output at about baud/10 bytes per second, in small batches."""
+    """A queue of output for the retro machine, paced at about baud/10 bytes
+    per second in small batches. pump() sends what is due without waiting,
+    so the modem can hold the rest (XOFF) and keep serving its input."""
 
     def __init__(self, baud):
         self.cps = baud / 10.0 if baud > 0 else 0.0
         self.batch = max(1, int(self.cps * 0.05)) if self.cps else 4096
         self.next_free = time.monotonic()
+        self.queue = bytearray()
 
-    def send(self, sock, data):
-        if not self.cps:
-            sock.sendall(data)
-            return
-        for i in range(0, len(data), self.batch):
-            part = data[i:i + self.batch]
+    def pump(self, sock):
+        while self.queue:
             now = time.monotonic()
-            if self.next_free > now:
-                time.sleep(self.next_free - now)
-            else:
-                self.next_free = now
+            if self.cps and self.next_free > now:
+                return
+            part = bytes(self.queue[:self.batch])
+            del self.queue[:self.batch]
             sock.sendall(part)
-            self.next_free += len(part) / self.cps
+            if self.cps:
+                self.next_free = max(self.next_free, now) + len(part) / self.cps
+
+    def wait(self):
+        """Seconds until the next batch is due (None: nothing queued)."""
+        if not self.queue:
+            return None
+        return max(0.0, self.next_free - time.monotonic()) if self.cps else 0.0
 
 
 class TelnetFilter:
@@ -167,7 +191,6 @@ class WiFiModem:
         self.baud = args.s
         self.connect_timeout = args.timeout
         self.telnet_mode = args.telnet
-        self.default_petscii = args.petscii
         self.trace = open(args.trace, "ab") if args.trace else None
         self.throttle = Throttle(self.baud)
         self.read_size = self.throttle.batch * 2 if self.throttle.cps else 4096
@@ -181,6 +204,7 @@ class WiFiModem:
 
         self.client = None
         self.remote = None
+        self.remote_flow = FCT_DISABLED
         self.telnet = None
         self.data_mode = False
         self.cmdbuf = bytearray()
@@ -205,7 +229,9 @@ class WiFiModem:
         self.verbose = True
         self.quiet = False
         self.line_end = b"\r\n"
-        self.petscii = self.default_petscii
+        self.petscii = False
+        self.flow = FCT_DISABLED
+        self.xon = True
 
     def load_phonebook(self, entries):
         files = [e[1:] if e.startswith("@") else e for e in entries if "=" not in e]
@@ -244,10 +270,31 @@ class WiFiModem:
 
     # ---------- output to the retro machine ----------
 
+    def held(self):
+        """XOFF came: output waits for XON (Zimodem's isSerialOut)."""
+        return self.flow == FCT_NORMAL and not self.xon
+
+    def out(self, data):
+        """Everything for the retro machine goes through the paced queue."""
+        self.throttle.queue += data
+        self.flush()
+
+    def flush(self):
+        if self.client and not self.held():
+            self.throttle.pump(self.client)
+
+    def flow_byte(self, b):
+        """XON/XOFF from the machine: True if the modem took the byte."""
+        if self.flow != FCT_NORMAL or b not in (XON, XOFF):
+            return False
+        self.xon = b == XON
+        self.flush()
+        return True
+
     def send_raw(self, data):
         if self.petscii:
             data = ascii_to_petscii(data)
-        self.throttle.send(self.client, data)
+        self.out(data)
 
     def send_info(self, lines):
         le = self.line_end
@@ -265,16 +312,18 @@ class WiFiModem:
     # ---------- command mode ----------
 
     def command_byte(self, raw):
+        if self.flow_byte(raw):
+            return
         b = petscii_to_ascii_byte(raw) if self.petscii else raw
         if b in (8, 127) or (self.petscii and raw == 20):  # BS, DEL, C64 INST/DEL
             if self.cmdbuf:
                 self.cmdbuf.pop()
                 if self.echo:
-                    self.client.sendall(bytes([raw]) if self.petscii else b"\x08 \x08")
+                    self.out(bytes([raw]) if self.petscii else b"\x08 \x08")
             return
         if b == 13:
             if self.echo:
-                self.client.sendall(bytes([raw]))
+                self.out(bytes([raw]))
             raw_line = bytes(self.cmdbuf)
             line = raw_line.decode("ascii", "ignore").strip()
             self.cmdbuf.clear()
@@ -284,12 +333,12 @@ class WiFiModem:
         if b < 32 or b > 126:
             return
         if self.echo:
-            self.client.sendall(bytes([raw]))
+            self.out(bytes([raw]))
         self.cmdbuf.append(b)
         if bytes(self.cmdbuf).upper() == b"A/":
             self.cmdbuf.clear()
             if self.echo:
-                self.client.sendall(b"\r")
+                self.out(b"\r")
             if self.last_cmd:
                 self.execute(self.last_cmd, self.last_cmd.encode("ascii", "ignore"))
             else:
@@ -396,6 +445,14 @@ class WiFiModem:
             self.line_end = b"\r" if v == 0 else b"\r\n"
         elif ch == "&P":
             self.petscii = n is None or n == 1
+        elif ch == "F":
+            if v > FCT_DISABLED:
+                return "ERROR"
+            self.set_flow(v)
+        elif ch == "&K":
+            if v > 4:                      # Zimodem: 5 and 6 are refused
+                return "ERROR"
+            self.set_flow(FCT_RTSCTS if v == 3 else FCT_NORMAL if v == 4 else FCT_DISABLED)
         elif ch == "H":
             if v == 0:
                 self.hang_up()
@@ -407,15 +464,26 @@ class WiFiModem:
         elif ch == "O":
             if not self.remote:
                 return "NO CARRIER"
-            self.data_mode = True
-            self.plus_count = 0
-            self.last_rx = time.monotonic()
+            self.to_stream()
             return "CONNECT"
         elif ch in IGNORED_COMMANDS or (ch.startswith("&") and ch[1] in IGNORED_AMP):
             pass
         else:
             return "ERROR"
         return None
+
+    def set_flow(self, fct):
+        self.flow = fct
+        self.xon = True
+        self.flush()
+
+    def to_stream(self):
+        """Into the call (ATD, ATO): its flow control replaces the ATF one,
+        and output is released, as Zimodem's ZStream::switchTo does."""
+        self.data_mode = True
+        self.plus_count = 0
+        self.last_rx = time.monotonic()
+        self.set_flow(self.remote_flow)
 
     def info(self, n):
         if n == 0:
@@ -473,11 +541,15 @@ class WiFiModem:
     # ---------- dialling ----------
 
     def resolve(self, target):
+        """host, port, modifiers: the dial modifiers (P PETSCII, X XON/XOFF,
+        R RTS/CTS, the others accepted): the whole string is tried first,
+        then with one modifier taken off the front, two, ... so a host such
+        as retro.example.org is not cut."""
         target = target.strip().rstrip(";").strip()
-        candidates = []
-        if target[:1].upper() in ("T", "P"):
-            candidates.append((target[1:].strip(), True))
-        candidates.append((target, False))
+        k = 0
+        while k < len(target) and target[k].upper() in DIAL_MODIFIERS:
+            k += 1
+        candidates = [(target[i:].strip(), target[:i].upper()) for i in range(k + 1)]
         for cand, modifier in candidates:
             cand = cand.strip('"').strip()
             if not cand:
@@ -512,8 +584,14 @@ class WiFiModem:
             self.result("NO CARRIER")
             return
         host, port, modifier = found
-        if modifier and rest.strip()[:1].upper() == "P":
+        if "P" in modifier:
             self.petscii = True
+        if "R" in modifier or ("X" not in modifier and self.flow == FCT_RTSCTS):
+            flow = FCT_RTSCTS
+        elif "X" in modifier:
+            flow = FCT_NORMAL
+        else:
+            flow = FCT_DISABLED
         self.send_info([f"DIALING {host}:{port}..."])
         try:
             self.remote = socket.create_connection((host, port), timeout=self.connect_timeout)
@@ -525,9 +603,8 @@ class WiFiModem:
             return
         use_telnet = self.telnet_mode == "on" or (self.telnet_mode == "auto" and port == 23)
         self.telnet = TelnetFilter() if use_telnet else None
-        self.data_mode = True
-        self.plus_count = 0
-        self.last_rx = time.monotonic()
+        self.remote_flow = flow
+        self.to_stream()
         print(f"[+] Connected to {host}:{port}" + (" (telnet)" if use_telnet else ""))
         self.result("CONNECT")
 
@@ -559,6 +636,8 @@ class WiFiModem:
             if self.plus_count:
                 out += bytes([esc_char]) * self.plus_count
                 self.plus_count = 0
+            if self.flow_byte(b):
+                continue
             out.append(petscii_to_ascii_byte(b) if self.petscii else b)
         self.last_rx = now
         if out:
@@ -586,9 +665,14 @@ class WiFiModem:
             self.hang_up()
             self.result("NO CARRIER")
 
+    def remote_room(self):
+        """Read the remote host only while output flows and the queue has
+        room (Zimodem: 4 KB); otherwise TCP holds the host back."""
+        return not self.held() and len(self.throttle.queue) < OUT_BUFSIZE
+
     def remote_data(self):
         try:
-            data = self.remote.recv(self.read_size)
+            data = self.remote.recv(min(self.read_size, OUT_BUFSIZE - len(self.throttle.queue)))
         except OSError:
             data = b""
         if not data:
@@ -609,13 +693,14 @@ class WiFiModem:
         if data:
             if self.petscii:
                 data = ascii_to_petscii(data)
-            self.throttle.send(self.client, data)
+            self.out(data)
 
     # ---------- server ----------
 
     def run_session(self, client, server):
         self.client = client
         self.cmdbuf.clear()
+        self.throttle.queue.clear()
         self.data_mode = False
         wifi = self.current_ssid if self.wifi_connected else "NOT CONNECTED"
         self.send_info([f"{VERSION} (ESP8266)",
@@ -623,9 +708,14 @@ class WiFiModem:
                         "READY"])
         while True:
             watch = [client, server]
-            if self.remote and self.data_mode:
+            reading_remote = self.remote and self.data_mode and self.remote_room()
+            if reading_remote:
                 watch.append(self.remote)
-            readable, _, _ = select.select(watch, [], [], 0.05)
+            timeout = 0.05
+            due = None if self.held() else self.throttle.wait()
+            if due is not None:
+                timeout = min(timeout, due)
+            readable, _, _ = select.select(watch, [], [], timeout)
             now = time.monotonic()
             if server in readable:
                 other, addr = server.accept()
@@ -643,8 +733,9 @@ class WiFiModem:
                         self.client_data(data[k:], now)
                         break
                     self.command_byte(b)
-            if self.remote and self.data_mode and self.remote in readable:
+            if reading_remote and self.remote and self.data_mode and self.remote in readable:
                 self.remote_data()
+            self.flush()
             if self.data_mode:
                 self.check_escape(time.monotonic())
 
@@ -692,7 +783,6 @@ def main():
     p.add_argument("--bind", default="127.0.0.1",
                    help="Address to listen on (default 127.0.0.1; 0.0.0.0 exposes the relay to your network)")
     p.add_argument("--ssid", help="Start already joined to this Wi-Fi SSID")
-    p.add_argument("--petscii", action="store_true", help="Set PETSCII mode as default on startup and resets")
     p.add_argument("-n", action="append",
                    help="Opt in to phonebook: @file (or file), or number=host:port; can repeat. No phonebook is loaded by default")
     p.add_argument("--timeout", type=float, default=5.0, help="Dial timeout in seconds (default 5)")

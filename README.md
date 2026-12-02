@@ -97,7 +97,6 @@ not create or load a phonebook unless one is supplied with `-n`.
 | `-s BAUD` | `1200` | Approximate outgoing byte rate; `0` disables pacing |
 | `--bind ADDRESS` | `127.0.0.1` | Interface to listen on |
 | `--ssid SSID` | none | Start connected to a simulated WiFi network |
-| `--petscii` | off | Enable PETSCII conversion at startup and after reset |
 | `-n SOURCE` | none | Repeatable phonebook file or inline entry |
 | `--timeout SEC` | `5.0` | Outgoing TCP connection timeout |
 | `--telnet MODE` | `auto` | `auto`, `on`, or `off` |
@@ -109,7 +108,6 @@ Examples:
 python3 wifitcpser.py
 python3 wifitcpser.py --bind 0.0.0.0 -v 25232 -s 2400
 python3 wifitcpser.py --ssid HOME
-python3 wifitcpser.py --petscii -n @phonebook.txt
 python3 wifitcpser.py -n @phonebook.txt -n 99=example.com:6400
 python3 wifitcpser.py --telnet on --trace trace.log
 ```
@@ -213,6 +211,7 @@ line, for example `ATE0V1Q0R0`.
 | `ATD"host[:port]"` | Dial a host and optional port |
 | `ATDT"host[:port]"` | Dial with Telnet handling enabled for this stream |
 | `ATDP"host[:port]"` | Dial and enable PETSCII output conversion |
+| `ATDX"host[:port]"` | Dial with XON/XOFF flow control for this call |
 | `ATO` | Resume the open TCP connection in Stream Mode |
 | `ATH` / `ATH0` | Hang up |
 | `ATE0` / `ATE1` | Disable/enable command-mode echo |
@@ -220,6 +219,7 @@ line, for example `ATE0V1Q0R0`.
 | `ATQ0` / `ATQ1` | Enable/suppress result codes |
 | `ATR0` | Use CR for modem-generated output |
 | `ATR1` | Use CRLF for modem-generated output |
+| `ATF1` / `AT&K4` | XON/XOFF flow control (`ATF4` / `AT&K0`: none) |
 | `AT&P0` | Disable PETSCII conversion |
 | `AT&P1` | Enable PETSCII conversion |
 | `ATZ` / `AT&F` | Hang up and reset in-memory settings |
@@ -244,12 +244,12 @@ The emulator never generates `RING` or `NO ANSWER`.
 
 ## PETSCII and Output Pacing
 
-The PETSCII option converts the emulator's ASCII modem messages and remote
-data into C64 character values. It is useful when a terminal program receives
-raw bytes over VICE.
+`AT&P1` converts the emulator's ASCII modem messages and remote data into C64
+character values, as Zimodem does; `AT&P0` turns it off, and so do `ATZ` and
+`AT&F`. It is for a plain PETSCII terminal calling an ASCII host; leave it off
+for PETSCII BBSes and for terminals that translate ASCII themselves.
 
 ```text
---petscii
 AT&P1
 AT&P0
 ```
@@ -337,7 +337,7 @@ an initialization string such as:
 ATE1V1Q0R0
 ```
 
-On a C64 that requires PETSCII conversion, use `--petscii` or send `AT&P1`.
+On a C64 that requires PETSCII conversion, send `AT&P1`.
 
 ## Unsupported Zimodem Features
 
@@ -350,7 +350,7 @@ behavior, including:
 | Real WiFi scan/configuration and password validation | simulated only |
 | Persistent flash settings and firmware updates | unsupported |
 | Serial baud, data/parity/stop-bit configuration | unsupported; use `-s` |
-| RTS/CTS or XON/XOFF flow control | unsupported |
+| RTS/CTS flow control | accepted (`ATF0`, `AT&K3`, `ATDR`); over TCP it needs nothing here: VICE stops reading its line while RTS is off |
 | Incoming TCP listeners and auto-answer | unsupported |
 | Multiple connection IDs and background connections | unsupported |
 | Runtime phonebook editing with `ATP` | unsupported; use `-n` |
@@ -363,8 +363,8 @@ For compatibility with common terminal initialization strings, the following
 command prefixes are recognized and ignored:
 
 ```text
-ATB ATC ATF ATL ATM ATN ATX ATY
-AT&C AT&D AT&K AT&M AT&S AT&W
+ATB ATC ATL ATM ATN ATX ATY
+AT&C AT&D AT&M AT&S AT&W
 ```
 
 Ignoring these commands does not implement their Zimodem behavior. They are

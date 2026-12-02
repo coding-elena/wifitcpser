@@ -149,8 +149,8 @@ survives retro-computer client disconnect/reconnect cycles.
 | `ATQ0` / `ATQ1` | Enables/disables modem result codes |
 | `ATR0` | Uses CR for modem-generated output |
 | `ATR1` | Uses CRLF for modem-generated output |
-| `AT&P0` | Disables PETSCII modem output |
-| `AT&P1` | Enables PETSCII modem output |
+| `AT&P0` | Disables PETSCII conversion |
+| `AT&P1` | Enables PETSCII conversion of modem messages and call data |
 | `ATZ` | Hangs up and resets settings to their defaults |
 | `AT&F` | Same reset behavior as `ATZ` |
 
@@ -237,7 +237,7 @@ ATDP"example.org:23"
 
 If no port is included, port `23` is assumed. `ATDT` enables the emulator's
 Telnet filter for that dial because the emulator recognizes `T` as a dial
-modifier. `ATDP` enables PETSCII conversion of modem messages.
+modifier. `ATDP` turns PETSCII conversion on, as `AT&P1` does (see section 7).
 
 To dial a phonebook entry:
 
@@ -256,6 +256,37 @@ to disable it.
 The Telnet filter removes negotiation bytes from the remote stream, replies
 to supported Echo/SGA options, and escapes outgoing IAC bytes. It does not
 implement Zimodem's full Telnet command set.
+
+### Flow Control
+
+As in Zimodem, XON/XOFF flow control lets a slow machine stop the modem:
+
+| Command | Emulator behavior |
+| :--- | :--- |
+| `ATF0` | RTS/CTS (accepted; a TCP serial line carries no RTS, but VICE stops reading it while RTS is off, so the modem waits anyway) |
+| `ATF1` | XON/XOFF |
+| `ATF2` / `ATF3` | Zimodem's packet modes (accepted; no effect) |
+| `ATF4` | None (the default, also after `ATZ` / `AT&F`) |
+| `AT&K0`-`AT&K2` | None |
+| `AT&K3` | RTS/CTS |
+| `AT&K4` | XON/XOFF |
+| `ATDX"host[:port]"` | Dial with XON/XOFF for this call |
+| `ATDR"host[:port]"` | Dial with RTS/CTS for this call |
+
+`ATF5` and above, `AT&K5` and `AT&K6` give `ERROR`, as on Zimodem.
+
+With XON/XOFF on, `$13` (XOFF) from the machine holds everything the modem
+sends it, and `$11` (XON) releases it. The modem keeps both bytes and never
+passes them on. In PETSCII, `$11` is cursor down and `$13` is HOME, so those
+keys can't be sent while XON/XOFF is on. While output is held, the modem
+queues at most 4 KB and then stops reading the remote host, so TCP holds the
+host back; no byte is lost.
+
+The `ATF` setting applies in command mode. A call has its own, as Zimodem
+does it: XON/XOFF only when dialled with `X`, RTS/CTS with `R` or when `ATF0`
+is set, otherwise none. So `ATF1` followed by a plain `ATD` gives a call
+without flow control. When the call starts, or `ATO` resumes it, its setting
+replaces the `ATF` one and output is released.
 
 ### Hang Up and Reconnect
 
@@ -280,12 +311,18 @@ up. `ATH1` and other numbered hangup forms are not implemented.
 
 ## 7. PETSCII and Characters
 
-With `AT&P1`, command-mode output is converted from ASCII to PETSCII. Typed
-bytes are converted back to ASCII for command parsing. The conversions are
-limited to the common C64/PETSCII character ranges.
+With `AT&P1`, the modem converts everything between the machine and the
+remote host, as Zimodem does: modem messages and data from the host go from
+ASCII to PETSCII, and bytes typed or sent by the machine go from PETSCII to
+ASCII, both in command mode and during a call. The conversions are limited to
+the common C64/PETSCII character ranges.
 
-`ATDP` also marks the dial as using PETSCII modem messages. Stream payload
-bytes themselves are not automatically converted.
+`ATDP` turns the same conversion on. It stays on after the call, until `AT&P0`,
+`ATZ` or `AT&F`.
+
+Use it for a plain PETSCII terminal calling an ASCII host. Leave it off for
+PETSCII BBSes and for terminals that translate ASCII themselves: there the
+conversion swaps letter case and garbles PETSCII graphics.
 
 Command-mode backspace and the C64 `INST/DEL` key clear the last command
 buffer byte. Echo is handled locally in command mode.
@@ -308,29 +345,32 @@ buffer byte. Echo is handled locally in command mode.
 | `ATW0` | Disconnect WiFi |
 | `ATD` | Dial a host, port, or phonebook entry |
 | `ATDT` | Dial with Telnet handling |
-| `ATDP` | Dial with PETSCII modem messages |
+| `ATDP` | Dial with PETSCII conversion on (like `AT&P1`) |
+| `ATDX` / `ATDR` | Dial with XON/XOFF / RTS/CTS for this call |
 | `ATO` | Return to the active connection |
 | `ATH` / `ATH0` | Hang up |
 | `ATE0` / `ATE1` | Echo off/on |
 | `ATV0` / `ATV1` | Numeric/verbose results |
 | `ATQ0` / `ATQ1` | Results on/off |
 | `ATR0` / `ATR1` | CR / CRLF modem output |
-| `AT&P0` / `AT&P1` | PETSCII command-mode messages off/on |
+| `AT&P0` / `AT&P1` | PETSCII conversion off/on |
+| `ATF0`-`ATF4` | Flow control: RTS/CTS, XON/XOFF, packet modes, none |
+| `AT&K0`-`AT&K4` | Flow control: none, RTS/CTS (3), XON/XOFF (4) |
 | `ATZ` / `AT&F` | Hang up and reset defaults |
 
 The following common modem commands are deliberately accepted and ignored:
 
 ```text
 ATB, ATC, ATL, ATM, ATN, ATX, ATY,
-AT&C, AT&D, AT&K, AT&S, AT&W
+AT&C, AT&D, AT&S, AT&W
 ```
 
 This makes common terminal initialization strings less likely to report
 `ERROR`, but it does not implement their real hardware behavior.
 
 Important unsupported commands include real baud reconfiguration (`ATB`),
-server listeners (`ATA` / `ATN`), connection IDs (`ATC`), flow control
-pins/registers (`ATF`), packet commands (`ATT` / `ATL`), persistent flash
+server listeners (`ATA` / `ATN`), connection IDs (`ATC`), RTS/CTS
+handshake pins and their registers, packet commands (`ATT` / `ATL`), persistent flash
 settings (`AT&W` / `AT&L`), firmware updates (`AT&U`), and NTP or printer
 commands.
 
