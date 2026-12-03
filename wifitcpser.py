@@ -47,6 +47,7 @@ import hashlib
 import os
 import select
 import socket
+import ssl
 import time
 
 WIFI_LIST_FILE = "wifi_list.txt"
@@ -191,6 +192,12 @@ class WiFiModem:
         self.baud = args.s
         self.connect_timeout = args.timeout
         self.telnet_mode = args.telnet
+        # Zimodem's S modifier: TLS, and like the card (setInsecure) no
+        # check of the certificate unless --verify-tls asks for it
+        self.tls = ssl.create_default_context()
+        if not getattr(args, "verify_tls", False):
+            self.tls.check_hostname = False
+            self.tls.verify_mode = ssl.CERT_NONE
         self.trace = open(args.trace, "ab") if args.trace else None
         self.throttle = Throttle(self.baud)
         self.read_size = self.throttle.batch * 2 if self.throttle.cps else 4096
@@ -542,7 +549,7 @@ class WiFiModem:
 
     def resolve(self, target):
         """host, port, modifiers: the dial modifiers (P PETSCII, X XON/XOFF,
-        R RTS/CTS, the others accepted): the whole string is tried first,
+        R RTS/CTS, S TLS, the others accepted): the whole string is tried first,
         then with one modifier taken off the front, two, ... so a host such
         as retro.example.org is not cut."""
         target = target.strip().rstrip(";").strip()
@@ -552,7 +559,7 @@ class WiFiModem:
         candidates = [(target[i:].strip(), target[:i].upper()) for i in range(k + 1)]
         for cand, modifier in candidates:
             cand = cand.strip('"').strip()
-            if not cand:
+            if not cand or '"' in cand:     # modifiers before a quoted host
                 continue
             if cand in self.phonebook:
                 cand = self.phonebook[cand]
@@ -595,9 +602,13 @@ class WiFiModem:
         self.send_info([f"DIALING {host}:{port}..."])
         try:
             self.remote = socket.create_connection((host, port), timeout=self.connect_timeout)
+            if "S" in modifier:
+                self.remote = self.tls.wrap_socket(self.remote, server_hostname=host)
             self.remote.settimeout(None)
-        except OSError as e:
+        except (OSError, ValueError) as e:
             print(f"[-] Connection failed to {host}:{port} -> {e}")
+            if self.remote:
+                self.remote.close()
             self.remote = None
             self.result("NO CARRIER")
             return
@@ -605,7 +616,8 @@ class WiFiModem:
         self.telnet = TelnetFilter() if use_telnet else None
         self.remote_flow = flow
         self.to_stream()
-        print(f"[+] Connected to {host}:{port}" + (" (telnet)" if use_telnet else ""))
+        print(f"[+] Connected to {host}:{port}" + (" (telnet)" if use_telnet else "")
+              + (" (tls)" if "S" in modifier else ""))
         self.result("CONNECT")
 
     def hang_up(self):
@@ -671,10 +683,17 @@ class WiFiModem:
         return not self.held() and len(self.throttle.queue) < OUT_BUFSIZE
 
     def remote_data(self):
+        remote = self.remote
         try:
-            data = self.remote.recv(min(self.read_size, OUT_BUFSIZE - len(self.throttle.queue)))
+            # TLS: what arrived may not be a whole record yet: don't wait for it
+            remote.settimeout(0 if isinstance(remote, ssl.SSLSocket) else None)
+            data = remote.recv(min(self.read_size, OUT_BUFSIZE - len(self.throttle.queue)))
+        except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
+            return
         except OSError:
             data = b""
+        finally:
+            remote.settimeout(None)
         if not data:
             print("[*] Remote host closed connection.")
             self.hang_up()
@@ -715,6 +734,11 @@ class WiFiModem:
             due = None if self.held() else self.throttle.wait()
             if due is not None:
                 timeout = min(timeout, due)
+            # TLS: bytes already decrypted don't show in select
+            pending = (reading_remote and isinstance(self.remote, ssl.SSLSocket)
+                       and self.remote.pending() > 0)
+            if pending:
+                timeout = 0
             readable, _, _ = select.select(watch, [], [], timeout)
             now = time.monotonic()
             if server in readable:
@@ -733,7 +757,7 @@ class WiFiModem:
                         self.client_data(data[k:], now)
                         break
                     self.command_byte(b)
-            if reading_remote and self.remote and self.data_mode and self.remote in readable:
+            if reading_remote and self.remote and self.data_mode and (pending or self.remote in readable):
                 self.remote_data()
             self.flush()
             if self.data_mode:
@@ -788,6 +812,8 @@ def main():
     p.add_argument("--timeout", type=float, default=5.0, help="Dial timeout in seconds (default 5)")
     p.add_argument("--telnet", choices=["auto", "on", "off"], default="auto",
                    help="Telnet negotiation: auto = only for port 23 (default)")
+    p.add_argument("--verify-tls", action="store_true",
+                   help="Check certificates on secure calls (ATDS); Zimodem doesn't, so off by default")
     p.add_argument("--trace", help="Append the raw remote stream to this file")
     args = p.parse_args()
 

@@ -33,3 +33,4 @@
 33=friabad.hopto.org:64128
 34=bbs.retrohack.se:64128
 35=goofsgarage.com:6464
+RETRO=bbs.retrocampus.com:6510

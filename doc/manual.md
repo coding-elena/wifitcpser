@@ -31,6 +31,7 @@ The default settings are:
 | `-n` | `phonebook.txt` | Phonebook file or command-line entry |
 | `--timeout` | `5.0` | TCP connection timeout in seconds |
 | `--telnet` | `auto` | Telnet handling: `auto`, `on`, or `off` |
+| `--verify-tls` | off | Check certificates on `ATDS` calls |
 | `--trace` | none | Append raw remote-stream bytes to a file |
 
 Examples:
@@ -271,6 +272,7 @@ As in Zimodem, XON/XOFF flow control lets a slow machine stop the modem:
 | `AT&K3` | RTS/CTS |
 | `AT&K4` | XON/XOFF |
 | `ATDX"host[:port]"` | Dial with XON/XOFF for this call |
+| `ATDS"host:port"` | Dial with TLS; certificates are not checked unless `--verify-tls` |
 | `ATDR"host[:port]"` | Dial with RTS/CTS for this call |
 
 `ATF5` and above, `AT&K5` and `AT&K6` give `ERROR`, as on Zimodem.

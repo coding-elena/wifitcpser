@@ -100,6 +100,7 @@ not create or load a phonebook unless one is supplied with `-n`.
 | `-n SOURCE` | none | Repeatable phonebook file or inline entry |
 | `--timeout SEC` | `5.0` | Outgoing TCP connection timeout |
 | `--telnet MODE` | `auto` | `auto`, `on`, or `off` |
+| `--verify-tls` | off | Check certificates on `ATDS` calls (Zimodem does not) |
 | `--trace FILE` | none | Append received remote-stream bytes to a file |
 
 Examples:
@@ -212,6 +213,7 @@ line, for example `ATE0V1Q0R0`.
 | `ATDT"host[:port]"` | Dial with Telnet handling enabled for this stream |
 | `ATDP"host[:port]"` | Dial and enable PETSCII output conversion |
 | `ATDX"host[:port]"` | Dial with XON/XOFF flow control for this call |
+| `ATDS"host:port"` | Dial with TLS (e.g. port 443); certificates are not checked unless `--verify-tls` |
 | `ATO` | Resume the open TCP connection in Stream Mode |
 | `ATH` / `ATH0` | Hang up |
 | `ATE0` / `ATE1` | Disable/enable command-mode echo |
