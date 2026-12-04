@@ -33,6 +33,7 @@ The default settings are:
 | `--telnet` | `auto` | Telnet handling: `auto`, `on`, or `off` |
 | `--verify-tls` | off | Check certificates on `ATDS` calls |
 | `--trace` | none | Append raw remote-stream bytes to a file |
+| `--log` | off | Print the machine's commands and the modem's replies |
 
 Examples:
 
@@ -388,6 +389,25 @@ Use `--trace` to capture bytes received from the remote host:
 ```text
 python3 wifitcpser.py --trace trace.log
 ```
+
+Use `--log` to print the conversation with the machine, a line at a time,
+with the seconds since start:
+
+```text
+    2.575 MC>  ATDT"example.com:80"\r
+    2.575 <MOD ATDT"example.com:80"
+    2.578 ---- call to example.com:80 up, data mode
+    2.578 <MOD \r\nCONNECT\r\n
+    3.877 ---- the remote host closed the call
+    3.877 ---- hang up, 2671 bytes still queued for the machine
+    3.877 <MOD \r\nNO CARRIER\r\n
+```
+
+* `MC>` what the machine sends in Command Mode (data sent during a call is
+  not shown; `--trace` has what the host sends)
+* `<MOD` the modem's own output: echo, result codes, messages
+* `----` calls, hang-ups and escapes, with the bytes of the call still
+  waiting to reach the machine (held by RTS or XOFF, or not paced out yet)
 
 The emulator also prints status information to the terminal:
 

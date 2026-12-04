@@ -102,6 +102,7 @@ not create or load a phonebook unless one is supplied with `-n`.
 | `--telnet MODE` | `auto` | `auto`, `on`, or `off` |
 | `--verify-tls` | off | Check certificates on `ATDS` calls (Zimodem does not) |
 | `--trace FILE` | none | Append received remote-stream bytes to a file |
+| `--log` | off | Print the machine's commands and the modem's replies |
 
 Examples:
 
@@ -315,6 +316,10 @@ When enabled, the emulator:
 
 Use `--trace FILE` to append raw remote bytes before Telnet filtering. This is
 mainly useful for debugging terminal, VICE, or BBS protocol behavior.
+
+Use `--log` to see the conversation with the machine: what it sends in
+command mode (`MC>`), the modem's own replies, echo included (`<MOD`), and
+the mode changes (`----`), with the seconds since start.
 
 ## VICE Setup
 

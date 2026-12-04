@@ -199,6 +199,11 @@ class WiFiModem:
             self.tls.check_hostname = False
             self.tls.verify_mode = ssl.CERT_NONE
         self.trace = open(args.trace, "ab") if args.trace else None
+        self.log = getattr(args, "log", False)
+        self.log_t0 = time.monotonic()
+        self.log_in = bytearray()     # machine -> modem, command mode
+        self.log_out = bytearray()    # modem -> machine, the modem's own replies
+        self.log_in_t = self.log_out_t = 0.0
         self.throttle = Throttle(self.baud)
         self.read_size = self.throttle.batch * 2 if self.throttle.cps else 4096
 
@@ -281,6 +286,44 @@ class WiFiModem:
         """XOFF came: output waits for XON (Zimodem's isSerialOut)."""
         return self.flow == FCT_NORMAL and not self.xon
 
+    # ---------- --log ----------
+
+    def log_event(self, text):
+        if self.log:
+            self.log_flush(force=True)
+            print(f"{time.monotonic() - self.log_t0:9.3f} ---- {text}", flush=True)
+
+    def log_bytes(self, way, data):
+        """Collect bytes for the log: printed a line at a time (see log_flush)."""
+        if not self.log or not data:
+            return
+        buf = self.log_in if way == "in" else self.log_out
+        if not buf:
+            now = time.monotonic()
+            if way == "in":
+                self.log_in_t = now
+            else:
+                self.log_out_t = now
+        buf += data
+
+    def log_flush(self, force=False):
+        """Print what was collected once it holds a line end, or after half a
+        second (typing, an echo without CR)."""
+        if not self.log:
+            return
+        now = time.monotonic()
+        for tag, buf, t in (("MC> ", self.log_in, self.log_in_t),
+                            ("<MOD", self.log_out, self.log_out_t)):
+            if buf and (force or b"\r" in buf or b"\n" in buf or now - t >= 0.5):
+                text = repr(bytes(buf))[2:-1]
+                print(f"{t - self.log_t0:9.3f} {tag} {text}", flush=True)
+                buf.clear()
+
+    def reply(self, data):
+        """The modem's own output (echo, results, messages)."""
+        self.log_bytes("out", data)
+        self.out(data)
+
     def out(self, data):
         """Everything for the retro machine goes through the paced queue."""
         self.throttle.queue += data
@@ -301,7 +344,7 @@ class WiFiModem:
     def send_raw(self, data):
         if self.petscii:
             data = ascii_to_petscii(data)
-        self.out(data)
+        self.reply(data)
 
     def send_info(self, lines):
         le = self.line_end
@@ -326,11 +369,11 @@ class WiFiModem:
             if self.cmdbuf:
                 self.cmdbuf.pop()
                 if self.echo:
-                    self.out(bytes([raw]) if self.petscii else b"\x08 \x08")
+                    self.reply(bytes([raw]) if self.petscii else b"\x08 \x08")
             return
         if b == 13:
             if self.echo:
-                self.out(bytes([raw]))
+                self.reply(bytes([raw]))
             raw_line = bytes(self.cmdbuf)
             line = raw_line.decode("ascii", "ignore").strip()
             self.cmdbuf.clear()
@@ -340,12 +383,12 @@ class WiFiModem:
         if b < 32 or b > 126:
             return
         if self.echo:
-            self.out(bytes([raw]))
+            self.reply(bytes([raw]))
         self.cmdbuf.append(b)
         if bytes(self.cmdbuf).upper() == b"A/":
             self.cmdbuf.clear()
             if self.echo:
-                self.out(b"\r")
+                self.reply(b"\r")
             if self.last_cmd:
                 self.execute(self.last_cmd, self.last_cmd.encode("ascii", "ignore"))
             else:
@@ -557,6 +600,7 @@ class WiFiModem:
         while k < len(target) and target[k].upper() in DIAL_MODIFIERS:
             k += 1
         candidates = [(target[i:].strip(), target[:i].upper()) for i in range(k + 1)]
+        self.resolve_error = None
         for cand, modifier in candidates:
             cand = cand.strip('"').strip()
             if not cand or '"' in cand:     # modifiers before a quoted host
@@ -573,7 +617,9 @@ class WiFiModem:
                 port = int(port_str)
             try:
                 socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-            except (socket.gaierror, UnicodeError):
+            except (socket.gaierror, UnicodeError) as e:
+                # the last one tried, for the log
+                self.resolve_error = (f"{host}:{port}", f"{host}: {e}")
                 continue
             return host, port, modifier
         return None
@@ -587,7 +633,11 @@ class WiFiModem:
             return
         found = self.resolve(rest)
         if not found:
-            print(f"[-] Cannot resolve dial string {rest!r}")
+            if self.resolve_error:
+                target, why = self.resolve_error
+                print(f"[-] Cannot resolve dialing {target!r} ({why})")
+            else:
+                print(f"[-] Cannot resolve dial string {rest!r}")
             self.result("NO CARRIER")
             return
         host, port, modifier = found
@@ -615,12 +665,15 @@ class WiFiModem:
         use_telnet = self.telnet_mode == "on" or (self.telnet_mode == "auto" and port == 23)
         self.telnet = TelnetFilter() if use_telnet else None
         self.remote_flow = flow
+        self.log_event(f"call to {host}:{port} up, data mode")
         self.to_stream()
         print(f"[+] Connected to {host}:{port}" + (" (telnet)" if use_telnet else "")
               + (" (tls)" if "S" in modifier else ""))
         self.result("CONNECT")
 
     def hang_up(self):
+        if self.remote or self.data_mode:
+            self.log_event(f"hang up, {len(self.throttle.queue)} bytes still queued for the machine")
         if self.remote:
             try:
                 self.remote.close()
@@ -662,6 +715,8 @@ class WiFiModem:
             count, self.plus_count = self.plus_count, 0
             if count == 3:
                 print("[*] Escape sequence, command mode (call kept, ATO resumes)")
+                self.log_event(f"+++ escape, command mode, {len(self.throttle.queue)} bytes "
+                               "still queued for the machine")
                 self.data_mode = False
                 self.result("OK")
             else:
@@ -696,6 +751,7 @@ class WiFiModem:
             remote.settimeout(None)
         if not data:
             print("[*] Remote host closed connection.")
+            self.log_event("the remote host closed the call")
             self.hang_up()
             self.result("NO CARRIER")
             return
@@ -756,12 +812,16 @@ class WiFiModem:
                     if self.data_mode:
                         self.client_data(data[k:], now)
                         break
+                    self.log_bytes("in", bytes([b]))
+                    if b == 13:
+                        self.log_flush(force=True)
                     self.command_byte(b)
             if reading_remote and self.remote and self.data_mode and (pending or self.remote in readable):
                 self.remote_data()
             self.flush()
             if self.data_mode:
                 self.check_escape(time.monotonic())
+            self.log_flush()
 
     def serve(self, bind, port):
         server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -774,6 +834,8 @@ class WiFiModem:
               f"Wi-Fi: {self.current_ssid or 'not connected'}")
         if self.trace:
             print(f"[*] Remote stream trace -> {self.trace.name}")
+        if self.log:
+            print("[*] Logging commands and replies (MC> machine, <MOD modem)")
         try:
             while True:
                 try:
@@ -815,6 +877,9 @@ def main():
     p.add_argument("--verify-tls", action="store_true",
                    help="Check certificates on secure calls (ATDS); Zimodem doesn't, so off by default")
     p.add_argument("--trace", help="Append the raw remote stream to this file")
+    p.add_argument("--log", action="store_true",
+                   help="Print what the machine sends in command mode and the modem's own "
+                        "replies (echo, results, messages), with mode changes")
     args = p.parse_args()
 
     create_default_files()
