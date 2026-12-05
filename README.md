@@ -102,6 +102,7 @@ not create or load a phonebook unless one is supplied with `-n`.
 | `--timeout SEC` | `5.0` | Outgoing TCP connection timeout |
 | `--ip232` / `--no-ip232` | IP232 enabled | Select IP232 or raw TCP on the serial side |
 | `--telnet MODE` | `auto` | `auto`, `on`, or `off` |
+| `--proxy HOST:PORT` | off | Transparent HTTP proxy for ordinary port 80 calls (proxy-capable versions) |
 | `--verify-tls` | off | Check certificates on `ATDS` calls (Zimodem does not) |
 | `--trace FILE` | none | Append received remote-stream bytes to a file |
 | `--log` | off | Print the machine's commands and the modem's replies |
@@ -378,6 +379,59 @@ socat STDIO,raw,echo=0,escape=0x1d TCP:127.0.0.1:25232,nodelay
 For socat directly connected to VICE (without this modem), use
 `TCP-LISTEN:25232,reuseaddr` instead of `TCP:127.0.0.1:25232,nodelay`
 and disable IP232 in VICE.
+
+## Transparent HTTP Proxy (RetroProxy)
+
+With a version of wifitcpser supporting `--proxy HOST:PORT`, HTTP proxying
+is transparent to the retro browser or client. No browser proxy configuration
+is required. The client dials the original hostname on port 80 as usual;
+wifitcpser connects to the configured proxy instead and converts ordinary HTTP
+requests to proxy format using the original destination.
+
+```text
+C64/C128 browser <-> VICE <-> wifitcpser <-> RetroProxy <-> Archive
+                     IP232          HTTP           HTTPS
+```
+
+### Browse the historical web
+
+Start RetroProxy in one terminal (default port 8888):
+
+```bash
+python3 retroproxy.py --date 1996 --info --textmode
+```
+
+Start the proxy-capable modem in another terminal:
+
+```bash
+python3 wifitcpser.py --ssid HOME --proxy 127.0.0.1:8888
+```
+
+Configure VICE to connect to `127.0.0.1:25232` with IP232 enabled.
+Open an original HTTP URL in the retro browser, for example:
+
+- `http://www.altavista.com/`
+- `http://www.yahoo.com/`
+- `http://www.geocities.com/SiliconValley/`
+
+The browser continues to dial the original website, not the proxy address.
+For example, it can dial `ATD"www.altavista.com:80"` and send its usual
+`GET / HTTP/1.0` request. wifitcpser handles the redirection and request
+conversion automatically. Phonebook calls and TLS calls bypass the proxy;
+ordinary calls to ports other than 80 are not redirected.
+
+RetroProxy retrieves archived pages from Wayback Machine or OoCities, not
+from the live web. `--info` displays the actual capture date and `--textmode`
+simplifies HTML for older browsers. Capture availability may vary.
+
+To change the requested archive date, open `http://snapshot/1997` directly
+in the retro browser. RetroProxy handles this internal address without an
+external DNS lookup.
+
+The proxy operates on the remote side, independently of IP232. Keep IP232
+enabled for VICE, or use `--no-ip232` for a raw TCP serial-side client.
+Keep the proxy on a trusted network; the client-to-proxy HTTP link is not
+encrypted.
 
 ## Unsupported Zimodem Features
 
