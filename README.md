@@ -67,6 +67,7 @@ The defaults are:
 | --- | --- |
 | Listen address | `127.0.0.1` |
 | Listen port | `25232` |
+| Serial transport | IP232 |
 | Output pace | `1200` baud |
 | WiFi state | disconnected |
 | Telnet handling | automatic for port 23 |
@@ -81,7 +82,7 @@ In VICE or your serial bridge, connect to:
 On startup the TCP client receives a banner similar to:
 
 ```text
-C64-WIFI-MODEM-EMU V1.1.3 (ESP8266)
+C64-WIFI-MODEM-EMU V1.1.5 (ESP8266)
 BAUD: 1200 | WIFI: NOT CONNECTED | IP: 0.0.0.0
 READY
 ```
@@ -99,6 +100,7 @@ not create or load a phonebook unless one is supplied with `-n`.
 | `--ssid SSID` | none | Start connected to a simulated WiFi network |
 | `-n SOURCE` | none | Repeatable phonebook file or inline entry |
 | `--timeout SEC` | `5.0` | Outgoing TCP connection timeout |
+| `--ip232` / `--no-ip232` | IP232 enabled | Select IP232 or raw TCP on the serial side |
 | `--telnet MODE` | `auto` | `auto`, `on`, or `off` |
 | `--verify-tls` | off | Check certificates on `ATDS` calls (Zimodem does not) |
 | `--trace FILE` | none | Append received remote-stream bytes to a file |
@@ -211,7 +213,7 @@ line, for example `ATE0V1Q0R0`.
 | `ATW0` | Disconnect simulated WiFi |
 | `ATDnumber` | Dial a phonebook entry |
 | `ATD"host[:port]"` | Dial a host and optional port |
-| `ATDT"host[:port]"` | Dial with Telnet handling enabled for this stream |
+| `ATDT"host[:port]"` | Dial with T modifier; Telnet handling follows `--telnet` |
 | `ATDP"host[:port]"` | Dial and enable PETSCII output conversion |
 | `ATDX"host[:port]"` | Dial with XON/XOFF flow control for this call |
 | `ATDS"host:port"` | Dial with TLS (e.g. port 443); certificates are not checked unless `--verify-tls` |
@@ -225,6 +227,8 @@ line, for example `ATE0V1Q0R0`.
 | `ATF1` / `AT&K4` | XON/XOFF flow control (`ATF4` / `AT&K0`: none) |
 | `AT&P0` | Disable PETSCII conversion |
 | `AT&P1` | Enable PETSCII conversion |
+| `AT&C0` / `AT&C1` | Force DCD on / follow carrier (default) |
+| `AT&D0`–`AT&D3` | Ignore DTR / command mode / hang up (default) / hang up and reset |
 | `ATZ` / `AT&F` | Hang up and reset in-memory settings |
 
 `ATZ` and `AT&F` do not reload a saved card configuration. The emulator has no
@@ -346,6 +350,35 @@ ATE1V1Q0R0
 
 On a C64 that requires PETSCII conversion, send `AT&P1`.
 
+## IP232 and raw TCP
+
+IP232 is enabled by default. Enable IP232 in VICE for the selected RS232
+network device. For device 1, use `-rsdev1 "127.0.0.1:25232" -rsdev1ip232`.
+For raw TCP, start the modem with `--no-ip232` and disable IP232 in VICE.
+
+| Wire bytes | VICE to modem | Modem to VICE |
+| --- | --- | --- |
+| `FF 00` | DTR off | DCD off |
+| `FF 01` | DTR on | DCD on |
+| `FF FF` | Literal FF | Literal FF |
+
+The decoder preserves escape state across TCP reads. IP232 applies only to
+ the serial-facing connection, independently of remote Telnet or TLS.
+DCD changes are sent immediately; queued serial data is preserved on remote
+ disconnect and continues to drain subject to pacing and flow control.
+RI and incoming calls are not implemented.
+
+For a direct raw TCP VT100 client of the modem, use:
+
+```bash
+python3 wifitcpser.py --no-ip232 --ssid HOME
+socat STDIO,raw,echo=0,escape=0x1d TCP:127.0.0.1:25232,nodelay
+```
+
+For socat directly connected to VICE (without this modem), use
+`TCP-LISTEN:25232,reuseaddr` instead of `TCP:127.0.0.1:25232,nodelay`
+and disable IP232 in VICE.
+
 ## Unsupported Zimodem Features
 
 This emulator implements a practical testing subset, not the full Zimodem
@@ -364,14 +397,14 @@ behavior, including:
 | Packet transmission/retransmission (`ATT`, `ATL`) | unsupported |
 | NTP, HTTP file streaming, and hostname/Telnet terminal-type settings | unsupported |
 | Packet mask/delimiter or hardware state-machine configuration | unsupported |
-| GPIO/DCD/CTS/RTS/RI/DTR/DSR register settings | unsupported |
+| Hardware GPIO/control-pin register settings | unsupported |
 
 For compatibility with common terminal initialization strings, the following
 command prefixes are recognized and ignored:
 
 ```text
 ATB ATC ATL ATM ATN ATX ATY
-AT&C AT&D AT&M AT&S AT&W
+AT&S AT&W
 ```
 
 Ignoring these commands does not implement their Zimodem behavior. They are
@@ -380,13 +413,13 @@ features require work in the emulator.
 
 ## Tests
 
-Run the focused Telnet filter tests:
+Run the Telnet, IP232, flow-control and TLS regression tests:
 
 ```bash
-python3 -m unittest test_wifitcpser.py
+python3 -m unittest test_wifitcpser test_flowcontrol test_tls
 ```
 
-The emulator can also be exercised with a local TCP echo server:
+The emulator can also be exercised with a local HTTP server:
 
 ```bash
 python3 -m http.server 8000

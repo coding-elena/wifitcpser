@@ -5,7 +5,7 @@ import threading
 import time
 import unittest
 
-from wifitcpser import WiFiModem, OUT_BUFSIZE
+from wifitcpser import WiFiModem, OUT_BUFSIZE, IP232
 
 XON, XOFF = b"\x11", b"\x13"
 
@@ -48,9 +48,10 @@ class Remote:
 
 
 class FlowControl(unittest.TestCase):
+    ip232 = False
     def setUp(self):
         args = argparse.Namespace(s=0, timeout=2.0, telnet="off",
-                                  trace=None, n=None, ssid="HOME")
+                                  trace=None, n=None, ssid="HOME", ip232=self.ip232)
         self.modem = WiFiModem(args)
         port = free_port()
         threading.Thread(target=self.modem.serve, args=("127.0.0.1", port),
@@ -152,6 +153,25 @@ class FlowControl(unittest.TestCase):
         remote = Remote()
         self.modem.phonebook = {"5": "127.0.0.1:%d" % remote.port}
         self.assertIn(b"CONNECT", self.cmd(b"ATD5"))
+
+
+class IP232FlowControl(FlowControl):
+    ip232 = True
+
+    def test_binary_and_dtr(self):
+        remote = Remote()
+        self.c.sendall(b"\xff")
+        self.c.sendall(b"\x01")
+        self.dial(b"", remote)
+        self.c.sendall(IP232.encode(b"A\xffB"))
+        time.sleep(0.2)
+        self.assertEqual(bytes(remote.got), b"A\xffB")
+        remote.send(b"C\xffD")
+        self.assertEqual(self.read(), b"C\xff\xffD")
+        self.c.sendall(b"\xff")
+        self.c.sendall(b"\x00")
+        self.assertIn(b"\xff\x00", self.read())
+        self.assertIsNone(self.modem.remote)
 
 
 if __name__ == "__main__":

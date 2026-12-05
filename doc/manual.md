@@ -28,12 +28,14 @@ The default settings are:
 | `-s` | `1200` | Output pacing in baud (not a real serial baud setting) |
 | `--bind` | `127.0.0.1` | Interface on which the emulator listens |
 | `--ssid` | none | Start already connected to this simulated SSID |
-| `-n` | `phonebook.txt` | Phonebook file or command-line entry |
+| `-n` | none | Phonebook file or command-line entry |
 | `--timeout` | `5.0` | TCP connection timeout in seconds |
 | `--telnet` | `auto` | Telnet handling: `auto`, `on`, or `off` |
 | `--verify-tls` | off | Check certificates on `ATDS` calls |
 | `--trace` | none | Append raw remote-stream bytes to a file |
-| `--log` | off | Print the machine's commands and the modem's replies |
+| `--log` | off | Print commands, replies, and IP232 control events |
+| `--ip232` | on | Enable TCPSER-style IP232 on the serial connection |
+| `--no-ip232` | off | Use raw TCP instead of IP232 |
 
 Examples:
 
@@ -48,12 +50,11 @@ python3 wifitcpser.py --trace trace.log
 Binding with `--bind 127.0.0.1` permits only local connections. Use
 `--bind 0.0.0.0` only on a trusted network.
 
-At startup the emulator creates `wifi_list.txt` and `phonebook.txt` if they do
-not exist. A C64-style client receives the emulator banner, WiFi state, IP
+At startup the emulator creates `wifi_list.txt` if it does not exist. A C64-style client receives the emulator banner, WiFi state, IP
 address, and `READY` line, for example:
 
 ```text
-C64-WIFI-MODEM-EMU V1.1.0 (ESP8266)
+C64-WIFI-MODEM-EMU V1.1.5 (ESP8266)
 BAUD: 1200 | WIFI: NOT CONNECTED | IP: 0.0.0.0
 READY
 ```
@@ -177,7 +178,7 @@ With `ATV1` (the default), the emulator uses word responses:
 | `OK` | Command succeeded |
 | `CONNECT` | TCP connection established |
 | `RING` | Not used by this emulator |
-| `NO CARRIER` | WiFi disconnected or host connection failed |
+| `NO CARRIER` | WiFi disconnected, host connection failed or active call lost |
 | `ERROR` | Unsupported or invalid command |
 | `BUSY` | TCP serial client is already occupied |
 | `NO ANSWER` | Not used by this emulator |
@@ -225,8 +226,7 @@ python3 wifitcpser.py -n 99=example.com:6400
 python3 wifitcpser.py -n @/path/to/phonebook.txt
 ```
 
-Repeating `-n` adds entries. Unless `-n` is used, the default file is
-`phonebook.txt`.
+Repeating `-n` adds entries. No phonebook is loaded unless `-n` is used.
 
 ### Direct Dial
 
@@ -237,9 +237,8 @@ ATDT"bbs.example.org:23"
 ATDP"example.org:23"
 ```
 
-If no port is included, port `23` is assumed. `ATDT` enables the emulator's
-Telnet filter for that dial because the emulator recognizes `T` as a dial
-modifier. `ATDP` turns PETSCII conversion on, as `AT&P1` does (see section 7).
+If no port is included, port `23` is assumed. `ATDT` accepts the `T` dial modifier, but Telnet filtering is controlled
+by `--telnet` and the destination port. `ATDP` turns PETSCII conversion on, as `AT&P1` does (see section 7).
 
 To dial a phonebook entry:
 
@@ -265,7 +264,7 @@ As in Zimodem, XON/XOFF flow control lets a slow machine stop the modem:
 
 | Command | Emulator behavior |
 | :--- | :--- |
-| `ATF0` | RTS/CTS (accepted; a TCP serial line carries no RTS, but VICE stops reading it while RTS is off, so the modem waits anyway) |
+| `ATF0` | RTS/CTS (accepted; IP232 and raw TCP carry no RTS, but VICE stops reading it while RTS is off, so the modem waits anyway) |
 | `ATF1` | XON/XOFF |
 | `ATF2` / `ATF3` | Zimodem's packet modes (accepted; no effect) |
 | `ATF4` | None (the default, also after `ATZ` / `AT&F`) |
@@ -347,7 +346,7 @@ buffer byte. Echo is handled locally in command mode.
 | `ATW"SSID,PASSWORD"` | Connect to a simulated network |
 | `ATW0` | Disconnect WiFi |
 | `ATD` | Dial a host, port, or phonebook entry |
-| `ATDT` | Dial with Telnet handling |
+| `ATDT` | Dial (Telnet handling depends on `--telnet`) |
 | `ATDP` | Dial with PETSCII conversion on (like `AT&P1`) |
 | `ATDX` / `ATDR` | Dial with XON/XOFF / RTS/CTS for this call |
 | `ATO` | Return to the active connection |
@@ -360,12 +359,15 @@ buffer byte. Echo is handled locally in command mode.
 | `ATF0`-`ATF4` | Flow control: RTS/CTS, XON/XOFF, packet modes, none |
 | `AT&K0`-`AT&K4` | Flow control: none, RTS/CTS (3), XON/XOFF (4) |
 | `ATZ` / `AT&F` | Hang up and reset defaults |
+| `AT&D0`-`AT&D3` | DTR handling (see IP232 section) |
+| `AT&C0` / `AT&C1` | Forced carrier / actual carrier |
+| `ATSn?` / `ATSn=v` | Read / set supported S-registers |
 
 The following common modem commands are deliberately accepted and ignored:
 
 ```text
 ATB, ATC, ATL, ATM, ATN, ATX, ATY,
-AT&C, AT&D, AT&S, AT&W
+AT&S, AT&W
 ```
 
 This makes common terminal initialization strings less likely to report
@@ -377,8 +379,19 @@ handshake pins and their registers, packet commands (`ATT` / `ATL`), persistent 
 settings (`AT&W` / `AT&L`), firmware updates (`AT&U`), and NTP or printer
 commands.
 
-Register syntax such as `ATS0=0`, `ATS12=1`, or `ATS12?` is accepted by the
-command parser and ignored; no S-register value is stored or implemented.
+### S-registers
+
+| Register | Default | Behavior |
+| :--- | :--- | :--- |
+| S0 | 0 | Stored; auto-answer is not implemented |
+| S1 | 0 | Stored; incoming ring counting is not implemented |
+| S2 | 43 | Escape character (`+`) |
+| S12 | 50 | Escape guard time in 20 ms units (1 second by default) |
+
+Use `ATSn=v` to set a supported register and `ATSn?` to query it.
+`ATSn` selects a register; `ATS?` queries the last selected register.
+Successful register operations do not emit a separate `OK` in this version.
+`ATZ` and `AT&F` do not reset these stored register values.
 
 ---
 
@@ -418,3 +431,83 @@ The emulator also prints status information to the terminal:
 * Connection and hang-up events
 * Escapes to Command Mode
 * TCP session errors
+
+---
+
+## 10. IP232 Serial Transport (VICE / TCPSER)
+
+Since V1.1.5, IP232 is enabled by default on the retro-computer TCP port.
+It carries serial bytes and modem control signals over the same connection.
+It does not change the outgoing remote TCP, Telnet or TLS protocol.
+
+### Configuration
+
+```text
+python3 wifitcpser.py -v 25232 -s 9600 --ssid HOME --log
+```
+
+In VICE, select the appropriate RS-232 device, set its network address to
+`127.0.0.1:25232`, and enable IP232 for that device. VICE is the TCP client;
+the emulator is the server. For example, for RS-232 device 1:
+
+```text
+-rsdev1 127.0.0.1:25232 -rsdev1ip232
+```
+
+For a raw TCP client, disable IP232 on both ends:
+
+```text
+python3 wifitcpser.py --no-ip232 -v 25232 -s 9600 --ssid HOME
+```
+
+### Wire protocol
+
+| Hex bytes | Machine to modem | Modem to machine |
+| :--- | :--- | :--- |
+| `FF 00` | DTR OFF | DCD OFF |
+| `FF 01` | DTR ON | DCD ON |
+| `FF FF` | Literal FF | Literal FF |
+| `00`–`FE` | Serial data | Serial data |
+
+Unknown escape sequences are ignored. IP232 does not carry RTS/CTS or
+baud-rate configuration. Output pacing counts serial bytes before escaping;
+DCD messages bypass pacing and XON/XOFF holds.
+
+### Hayes modem control
+
+| Command | Behavior |
+| :--- | :--- |
+| `AT&D0` | Ignore DTR changes |
+| `AT&D1` | On falling DTR, enter command mode if streaming; keep the call |
+| `AT&D2` | On falling DTR, hang up (default) |
+| `AT&D3` | On falling DTR, hang up and reset modem settings |
+| `AT&C0` | Force DCD ON |
+| `AT&C1` | DCD follows the remote connection (default) |
+
+DTR starts OFF for each serial session. Only an ON-to-OFF transition triggers
+the configured DTR action. Initial DCD is sent when the client connects,
+and subsequent changes are sent when carrier state changes. A DTR-triggered
+hangup of an active call reports `NO CARRIER` unless quiet mode suppresses it.
+The guarded `+++` escape does not drop carrier. In raw TCP mode, no DTR/DCD
+messages are exchanged.
+
+### TCP fragmentation and binary data
+
+TCP does not preserve message boundaries. The IP232 decoder retains its
+`escaped` state between `recv()` calls and resets it only for a new session.
+For example:
+
+| TCP read | Decoded event | Pending escape |
+| :--- | :--- | :--- |
+| `41 42 FF` | Data: `41 42` | yes |
+| `01 43 FF` | DTR ON, then data: `43` | yes |
+| `FF 44` | Data: `FF 44` | no |
+
+Data and control events are processed in wire order. Outgoing literal FF
+bytes are doubled, including binary call data. For binary transfers, disable
+PETSCII conversion and software flow control when appropriate. IP232 escaping
+is independent of Telnet IAC escaping on the remote side.
+
+With `--log`, IP232 DTR and DCD events appear alongside modem diagnostics.
+This describes the implemented protocol subset, not full TCPSER or Zimodem
+compatibility. Incoming modem calls are not implemented.

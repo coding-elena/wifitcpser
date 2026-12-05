@@ -10,10 +10,10 @@ import threading
 import time
 import unittest
 
-from wifitcpser import WiFiModem
+from wifitcpser import WiFiModem, IP232
 from test_flowcontrol import free_port
 
-PAGE = bytes(i * 7 % 251 for i in range(50000))
+PAGE = bytes(i * 7 % 251 for i in range(50000)) + b"\xff\x00\xff\x01"
 
 
 @unittest.skipUnless(shutil.which("openssl"), "needs openssl to make a certificate")
@@ -52,9 +52,9 @@ class SecureCalls(unittest.TestCase):
         threading.Thread(target=run, daemon=True).start()
         return srv.getsockname()[1]
 
-    def call(self, kind, verify=False, send=b""):
+    def call(self, kind, verify=False, send=b"", ip232=False):
         modem = WiFiModem(argparse.Namespace(s=0, timeout=2.0, telnet="off", trace=None, n=None,
-                                             ssid="HOME", verify_tls=verify))
+                                             ssid="HOME", verify_tls=verify, ip232=ip232))
         port = free_port()
         threading.Thread(target=modem.serve, args=("127.0.0.1", port), daemon=True).start()
         for _ in range(100):
@@ -70,7 +70,7 @@ class SecureCalls(unittest.TestCase):
         while b"CONNECT\r\n" not in out and b"NO CARRIER\r\n" not in out:
             out += c.recv(4096)
         if send and b"CONNECT\r\n" in out:
-            c.sendall(send)
+            c.sendall(IP232.encode(send) if ip232 else send)
             while not out.endswith(b"NO CARRIER\r\n"):
                 out += c.recv(65536)
         return out
@@ -79,6 +79,14 @@ class SecureCalls(unittest.TestCase):
         out = self.call("tls", send=b"GET")
         self.assertEqual(self.got, b"GET")
         self.assertIn(b"CONNECT\r\n" + PAGE + b"\r\nNO CARRIER\r\n", out)
+
+    def test_ip232_binary_page(self):
+        out = self.call("tls", send=b"GET\xff", ip232=True)
+        self.assertEqual(self.got, b"GET\xff")
+        self.assertIn(b"\xff\x01", out)
+        self.assertIn(b"\xff\x00", out)
+        decoded = b"".join(e for e in IP232().feed(out) if isinstance(e, bytes))
+        self.assertIn(b"CONNECT\r\n" + PAGE + b"\r\nNO CARRIER\r\n", decoded)
 
     def test_bad_certificate_refused_when_checking(self):
         out = self.call("tls", verify=True)

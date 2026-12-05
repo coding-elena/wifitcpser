@@ -1,8 +1,8 @@
 """Focused regression tests for the lightweight Telnet stream filter."""
 import unittest
 
-from wifitcpser_updated import (
-    TelnetFilter, IAC, DONT, DO, WONT, WILL, SB, SE, OPT_ECHO, OPT_SGA,
+from wifitcpser import (
+    IP232, TelnetFilter, IAC, DONT, DO, WONT, WILL, SB, SE, OPT_ECHO, OPT_SGA,
 )
 
 
@@ -68,6 +68,29 @@ class TelnetFilterTests(unittest.TestCase):
         filt = TelnetFilter()
         stream = bytes([IAC, DONT, OPT_SGA, IAC, WONT, OPT_ECHO])
         self.assertEqual(filt.feed(stream), (b"", b""))
+
+
+class IP232Tests(unittest.TestCase):
+    def test_fragmented_controls_and_data(self):
+        for split in range(9):
+            wire = b"A\xff\x01B\xff\xff\xff\x00"
+            codec = IP232()
+            events = list(codec.feed(wire[:split])) + list(codec.feed(wire[split:]))
+            self.assertEqual([e for e in events if isinstance(e, bool)], [True, False])
+            self.assertEqual(b"".join(e for e in events if isinstance(e, bytes)), b"AB\xff")
+            self.assertEqual(events[0], b"A")
+            self.assertIs(events[-1], False)
+
+    def test_all_bytes(self):
+        payload = bytes(range(256))
+        codec = IP232()
+        events = [event for b in IP232.encode(payload) for event in codec.feed(bytes([b]))]
+        self.assertEqual(b"".join(events), payload)
+
+    def test_new_session(self):
+        codec = IP232()
+        self.assertEqual(list(codec.feed(b"\xff")), [])
+        self.assertEqual(list(IP232().feed(b"A")), [b"A"])
 
 
 if __name__ == "__main__":
