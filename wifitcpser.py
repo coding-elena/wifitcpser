@@ -137,7 +137,8 @@ class Throttle:
             wire = encode(part)
             sock.sendall(wire)
             if debug:
-                debug(f"SERIAL TX pending={len(self.queue)}", wire)
+                debug(f"SERIAL TX DATA queue={len(self.queue)+len(part)}->{len(self.queue)}", part)
+                debug(f"SERIAL TX WIRE pending={len(self.queue)}", wire)
             if self.cps:
                 self.next_free = max(self.next_free, now) + len(part) / self.cps
 
@@ -245,6 +246,7 @@ class WiFiModem:
         self.debug_io = getattr(args, "debug_io", False)
         self.log = getattr(args, "log", False) or self.debug_io
         self.log_t0 = time.monotonic()
+        self.debug_seq = 0
         self.log_in = bytearray()     # machine -> modem, command mode
         self.log_out = bytearray()    # modem -> machine, the modem's own replies
         self.log_in_t = self.log_out_t = 0.0
@@ -339,8 +341,10 @@ class WiFiModem:
 
     def debug(self, event, data=None):
         if self.debug_io:
-            suffix = "" if data is None else f" {len(data)} bytes {data!r}"
-            print(f"{time.monotonic() - self.log_t0:9.3f} IO {event}{suffix}", flush=True)
+            self.debug_seq += 1
+            suffix = "" if data is None else (
+                f" {len(data)} bytes {bytes(data)!r}\n    HEX: {bytes(data).hex(' ')}")
+            print(f"{time.monotonic() - self.log_t0:9.3f} IO #{self.debug_seq:06d} {event}{suffix}", flush=True)
 
     def log_event(self, text):
         if self.log:
@@ -376,11 +380,14 @@ class WiFiModem:
     def reply(self, data):
         """The modem's own output (echo, results, messages)."""
         self.log_bytes("out", data)
-        self.out(data)
+        self.debug("MODEM TX", data)
+        self.out(data, source="MODEM")
 
-    def out(self, data):
+    def out(self, data, source="REMOTE"):
         """Everything for the retro machine goes through the paced queue."""
+        before = len(self.throttle.queue)
         self.throttle.queue += data
+        self.debug(f"QUEUE ADD {source} {before}->{len(self.throttle.queue)}", data)
         self.flush()
 
     def flush(self):
@@ -398,10 +405,12 @@ class WiFiModem:
 
     def set_dtr(self, active):
         previous, self.dtr = self.dtr, active
+        self.debug(f"IP232 DTR {previous} -> {active} pending={len(self.throttle.queue)}")
         self.log_event(f"IP232 DTR {'ON' if active else 'OFF'}")
         if previous and not active:
             if self.dtr_mode == 1 and self.data_mode:
                 self.data_mode = False
+                self.debug(f"MODE -> COMMAND DTR pending={len(self.throttle.queue)}")
                 self.plus_count = 0
                 self.result("OK")
             elif self.dtr_mode in (2, 3):
@@ -625,6 +634,7 @@ class WiFiModem:
         """Into the call (ATD, ATO): its flow control replaces the ATF one,
         and output is released, as Zimodem's ZStream::switchTo does."""
         self.data_mode = True
+        self.debug(f"MODE -> STREAM pending={len(self.throttle.queue)} line_end={self.line_end!r}")
         self.plus_count = 0
         self.last_rx = time.monotonic()
         self.set_flow(self.remote_flow)
@@ -799,6 +809,7 @@ class WiFiModem:
             self.log_event(f"hang up, {len(self.throttle.queue)} bytes still queued for the machine")
         if explicit and self.proxy_target:
             # Abort HTTP output on ATH, not on normal remote EOF.
+            self.debug("QUEUE DISCARD explicit ATH", self.throttle.queue)
             self.throttle.queue.clear()
             self.xon = True
         if self.remote:
@@ -818,6 +829,7 @@ class WiFiModem:
         self.proxy_buffer.clear()
         self.proxy_request_sent = False
         self.data_mode = False
+        self.debug(f"MODE -> COMMAND hangup pending={len(self.throttle.queue)}")
         self.plus_count = 0
         self.update_dcd()
 
@@ -854,6 +866,7 @@ class WiFiModem:
                 self.log_event(f"+++ escape, command mode, {len(self.throttle.queue)} bytes "
                                "still queued for the machine")
                 self.data_mode = False
+                self.debug(f"MODE -> COMMAND escape pending={len(self.throttle.queue)}")
                 self.result("OK")
             else:
                 esc_char = self.s_registers.get(2, ord('+'))
@@ -898,6 +911,7 @@ class WiFiModem:
             if self.proxy_request_sent:
                 return  # one request per call
             self.proxy_buffer.extend(data)
+            self.debug(f"PROXY BUFFER pending={len(self.proxy_buffer)}")
             end = self.proxy_buffer.find(b"\r\n\r\n")
             if (end < 0 and len(self.proxy_buffer) > PROXY_HEADER_LIMIT) or end > PROXY_HEADER_LIMIT:
                 self.hang_up()
@@ -906,8 +920,11 @@ class WiFiModem:
             if end < 0:
                 return
             try:
+                self.debug("PROXY REQUEST BEFORE", self.proxy_buffer[:end+4])
                 data = self.rewrite_proxy_request(bytes(self.proxy_buffer[:end]))
-            except (ValueError, UnicodeError):
+                self.debug("PROXY REQUEST AFTER", data)
+            except (ValueError, UnicodeError) as exc:
+                self.debug(f"PROXY REQUEST ERROR {exc!r}", self.proxy_buffer)
                 self.hang_up()
                 self.result("NO CARRIER")
                 return
@@ -966,9 +983,11 @@ class WiFiModem:
             self.trace.flush()
         if self.telnet:
             data, reply = self.telnet.feed(data)
+            self.debug("TELNET RX DATA", data)
             if reply:
                 try:
                     self.remote.sendall(reply)
+                    self.debug("TCP TX TELNET", reply)
                 except OSError:
                     pass
         if data:
@@ -1031,14 +1050,18 @@ class WiFiModem:
                         self.set_dtr(event)
                         continue
                     data = event
+                    self.debug(f"SERIAL RX DATA mode={'STREAM' if self.data_mode else 'COMMAND'}", data)
                     for k, b in enumerate(data):
                         if self.data_mode:
+                            self.debug("STREAM RX DATA", data[k:])
                             self.client_data(data[k:], now)
                             break
                         self.log_bytes("in", bytes([b]))
                         if b == 13:
                             self.log_flush(force=True)
                         self.command_byte(b)
+                if self.ip232_enabled:
+                    self.debug(f"IP232 decoder escaped={self.ip232.escaped}")
             if reading_remote and self.remote and self.data_mode and (pending or self.remote in readable):
                 self.remote_data()
             self.flush()
@@ -1112,7 +1135,7 @@ def main():
                    help="Check certificates on secure calls (ATDS); Zimodem doesn't, so off by default")
     p.add_argument("--trace", help="Append the raw remote stream to this file")
     p.add_argument("--debug-io", action="store_true",
-                   help="Log raw bidirectional I/O, queue sizes and IP232 events (may contain secrets)")
+                   help="Log full raw and hex I/O, queue sizes, mode changes, proxy and IP232 events (may contain secrets)")
     p.add_argument("--log", action="store_true",
                    help="Print what the machine sends in command mode and the modem's own "
                         "replies (echo, results, messages), with mode changes")
