@@ -39,7 +39,7 @@ The emulator:
 - handles AT commands locally;
 - maintains simulated WiFi state;
 - opens outgoing TCP connections;
-- relays bytes in both directions;
+- relays bytes in both directions and preserves output ordering between payload and IP232 carrier events;
 - optionally filters Telnet negotiation;
 - optionally converts modem output and command input between ASCII and PETSCII.
 
@@ -82,7 +82,7 @@ In VICE or your serial bridge, connect to:
 On startup the TCP client receives a banner similar to:
 
 ```text
-C64-WIFI-MODEM-EMU V1.1.5 (ESP8266)
+C64-WIFI-MODEM-EMU V1.2.0 (generic)
 BAUD: 1200 | WIFI: NOT CONNECTED | IP: 0.0.0.0
 READY
 ```
@@ -106,6 +106,7 @@ not create or load a phonebook unless one is supplied with `-n`.
 | `--verify-tls` | off | Check certificates on `ATDS` calls (Zimodem does not) |
 | `--trace FILE` | none | Append received remote-stream bytes to a file |
 | `--log` | off | Print the machine's commands and the modem's replies |
+| `--debug-io` | off | Log raw I/O, queue sizes and IP232 events; may expose secrets |
 
 Examples:
 
@@ -231,6 +232,8 @@ line, for example `ATE0V1Q0R0`.
 | `AT&C0` / `AT&C1` | Force DCD on / follow carrier (default) |
 | `AT&D0`–`AT&D3` | Ignore DTR / command mode / hang up (default) / hang up and reset |
 | `ATZ` / `AT&F` | Hang up and reset in-memory settings |
+| `ATSn?` / `ATSn=v` | Query/set supported registers S0, S1, S2, S10, S12 |
+| `ATS10=14` | Carrier-loss delay: 14 × 100 ms (default); 0 immediate, 255 indefinite |
 
 `ATZ` and `AT&F` do not reload a saved card configuration. The emulator has no
 flash storage. WiFi state remains in process memory.
@@ -365,9 +368,15 @@ For raw TCP, start the modem with `--no-ip232` and disable IP232 in VICE.
 
 The decoder preserves escape state across TCP reads. IP232 applies only to
  the serial-facing connection, independently of remote Telnet or TLS.
-DCD changes are sent immediately; queued serial data is preserved on remote
- disconnect and continues to drain subject to pacing and flow control.
-RI and incoming calls are not implemented.
+DCD changes are queued in wire order with serial payload. At detected remote EOF,
+the selected carrier-loss policy determines when S10 starts. On expiry, with `AT&C1`, the modem queues DCD
+OFF behind pending payload, then `NO CARRIER` (unless quiet mode is enabled).
+The VICE socket stays open. XOFF holds both payload and control events.
+VICE does not receive RTS over IP232; its ACIA pauses socket reads when RTS is
+inactive, so TCP buffers may fill and DCD/RI updates may remain unread.
+The modem implements DTR/DCD only; RI and incoming calls are not implemented.
+The remote-read threshold depends on the selected profile. Relay writes are nonblocking.
+See [IP232 analysis](doc/IP232_ANALYSIS.md) for details.
 
 For a direct raw TCP VT100 client of the modem, use:
 
@@ -444,7 +453,7 @@ behavior, including:
 | Real WiFi scan/configuration and password validation | simulated only |
 | Persistent flash settings and firmware updates | unsupported |
 | Serial baud, data/parity/stop-bit configuration | unsupported; use `-s` |
-| RTS/CTS flow control | accepted (`ATF0`, `AT&K3`, `ATDR`); over TCP it needs nothing here: VICE stops reading its line while RTS is off |
+| RTS/CTS flow control | accepted (`ATF0`, `AT&K3`, `ATDR`); RTS is not transported; VICE pauses socket reads and TCP backpressure eventually applies |
 | Incoming TCP listeners and auto-answer | unsupported |
 | Multiple connection IDs and background connections | unsupported |
 | Runtime phonebook editing with `ATP` | unsupported; use `-n` |
@@ -470,7 +479,7 @@ features require work in the emulator.
 Run the Telnet, IP232, flow-control and TLS regression tests:
 
 ```bash
-python3 -m unittest test_wifitcpser test_flowcontrol test_tls
+python3 -m unittest test_wifitcpser test_flowcontrol test_tls test_ip232_order test_profiles
 ```
 
 The emulator can also be exercised with a local HTTP server:
@@ -491,4 +500,39 @@ ATD1
 ## Documentation
 
 - [Comprehensive emulator manual](doc/manual.md)
-- [C64/Zimodem-compatible command guide](doc/c64_hayes_compatible_wifi_modem_guide.md)
+- [Physical C64/Zimodem modem guide](doc/c64_hayes_compatible_wifi_modem_guide.md)
+- [IP232 technical analysis](doc/IP232_ANALYSIS.md)
+
+## Modem profiles and overrides
+
+| Profile | RX threshold | TX queue | Baud | Carrier loss | S10 | EOL |
+| --- | ---: | ---: | ---: | --- | --- | --- |
+| generic (default) | 8192 | 8192 | 1200 | drain | 14 | CRLF |
+| zimodem | 4095 | 4096 | 1200 | drain | unsupported | CRLF |
+| ultimate64 | 512 | 2048 | 38400 | eof | unsupported | CR |
+
+Use `--profile generic`, `--profile zimodem` or `--profile ultimate64`.
+Overrides: `--rx-buffer BYTES`, `--tx-buffer BYTES` (minimum 8), `-s BAUD`,
+`--carrier-loss eof|drain`, `--drain-timeout SEC`, `--s10 0..255`, and
+`--eol cr|crlf`. Explicit S10 enables the register on any profile. Reset restores
+configured S10 and EOL. Drain waits for the Python payload/control/wire queues,
+not the C64. EOF schedules loss immediately, subject to S10; both policies
+preserve wire ordering. Drain timeout schedules loss without discarding queued
+payload; it does not guarantee delivery by the deadline. S10=255 waits indefinitely.
+Zimodem stops remote reads during XOFF; other profiles buffer until threshold.
+
+Serial and remote relay writes are nonblocking and retain partial writes.
+RX is a remote-read threshold, not a hard cap on all output; command responses
+and encoded batches can exceed it. TX overflow aborts the call rather than
+silently truncating; proxy request staging is separately bounded by the HTTP
+header limit. TLS handshake and dialing remain synchronous. TLS readiness
+edge cases and full VICE integration require further testing. Profiles share
+Hayes commands and do not emulate physical UART/ACIA FIFOs or GPIO timing.
+IP232 cannot communicate RTS directly. SwiftLink is an interface, not a profile.
+
+```bash
+python wifitcpser.py --profile zimodem -s 9600
+python wifitcpser.py --profile ultimate64
+python wifitcpser.py --profile generic --rx-buffer 16384 --s10 14
+python -m unittest -v test_profiles test_ip232_order
+```

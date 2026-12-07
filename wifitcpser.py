@@ -53,7 +53,7 @@ from urllib.parse import urlsplit
 
 WIFI_LIST_FILE = "wifi_list.txt"
 DEFAULT_PHONEBOOK_FILE = "phonebook.txt"
-VERSION = "C64-WIFI-MODEM-EMU V1.1.5"
+VERSION = "C64-WIFI-MODEM-EMU V1.2.0"
 
 RESULT_CODES = {"OK": 0, "CONNECT": 1, "RING": 2, "NO CARRIER": 3,
                 "ERROR": 4, "BUSY": 7, "NO ANSWER": 8}
@@ -116,6 +116,13 @@ def petscii_to_ascii_byte(b):
     return b
 
 
+# Firmware-inspired defaults, not cycle-accurate hardware models.
+PROFILES = {
+    "generic": (8192, 8192, 1200, "drain", 14, "crlf"),
+    "zimodem": (4095, 4096, 1200, "drain", None, "crlf"),
+    "ultimate64": (512, 2048, 38400, "eof", None, "cr"),
+}
+
 class Throttle:
     """A queue of output for the retro machine, paced at about baud/10 bytes
     per second in small batches. pump() sends what is due without waiting,
@@ -126,24 +133,48 @@ class Throttle:
         self.batch = max(1, int(self.cps * 0.05)) if self.cps else 4096
         self.next_free = time.monotonic()
         self.queue = bytearray()
+        self.wire = bytearray()  # partially written encoded batch
+        self.controls = []  # (payload bytes before event, raw IP232 bytes)
 
     def pump(self, sock, encode=bytes, debug=None):
-        while self.queue:
+        while self.queue or self.controls or self.wire:
+            if self.wire:
+                try:
+                    if hasattr(sock, "send"):
+                        n = sock.send(self.wire)
+                        if not n:
+                            raise OSError("serial socket closed")
+                        del self.wire[:n]
+                    else:  # simple test sinks
+                        sock.sendall(self.wire)
+                        self.wire.clear()
+                except BlockingIOError:
+                    return
+                continue
+            if self.controls and self.controls[0][0] == 0:
+                _, wire = self.controls.pop(0)
+                self.wire.extend(wire)
+                if debug:
+                    debug("IP232 CONTROL TX", wire)
+                continue
             now = time.monotonic()
             if self.cps and self.next_free > now:
                 return
-            part = bytes(self.queue[:self.batch])
-            del self.queue[:self.batch]
+            limit = min(self.batch, self.controls[0][0]) if self.controls else self.batch
+            part = bytes(self.queue[:limit])
+            del self.queue[:len(part)]
+            self.controls = [(offset - len(part), wire) for offset, wire in self.controls]
             wire = encode(part)
-            sock.sendall(wire)
+            self.wire.extend(wire)
             if debug:
-                debug(f"SERIAL TX DATA queue={len(self.queue)+len(part)}->{len(self.queue)}", part)
-                debug(f"SERIAL TX WIRE pending={len(self.queue)}", wire)
+                debug(f"SERIAL TX pending={len(self.queue)}", wire)
             if self.cps:
                 self.next_free = max(self.next_free, now) + len(part) / self.cps
 
     def wait(self):
         """Seconds until the next batch is due (None: nothing queued)."""
+        if self.wire or (self.controls and self.controls[0][0] == 0):
+            return 0.0
         if not self.queue:
             return None
         return max(0.0, self.next_free - time.monotonic()) if self.cps else 0.0
@@ -229,7 +260,22 @@ class WiFiModem:
         self.ip232 = IP232()
         self.dtr = False
         self.dcd = None
-        self.baud = args.s
+        self.profile = getattr(args, "profile", "generic")
+        rx, tx, baud, loss, s10, eol = PROFILES[self.profile]
+        def option(name, default):
+            value = getattr(args, name, None)
+            return default if value is None else value
+        self.baud = option("s", baud)
+        self.rx_buffer = option("rx_buffer", rx)
+        self.tx_buffer = option("tx_buffer", tx)
+        self.carrier_loss = option("carrier_loss", loss)
+        self.default_s10 = option("s10", s10)
+        self.default_eol = option("eol", eol)
+        self.drain_timeout = option("drain_timeout", None)
+        self.remote_tx = bytearray()
+        self.proxy_tx = bytearray()
+        self.eof_at = None
+        self.tx_failed = False
         self.connect_timeout = args.timeout
         self.proxy = getattr(args, "proxy", None)
         self.proxy_target = None
@@ -246,7 +292,6 @@ class WiFiModem:
         self.debug_io = getattr(args, "debug_io", False)
         self.log = getattr(args, "log", False) or self.debug_io
         self.log_t0 = time.monotonic()
-        self.debug_seq = 0
         self.log_in = bytearray()     # machine -> modem, command mode
         self.log_out = bytearray()    # modem -> machine, the modem's own replies
         self.log_in_t = self.log_out_t = 0.0
@@ -285,13 +330,16 @@ class WiFiModem:
     # ---------- setup ----------
 
     def reset_settings(self):
-        self.s_registers[10] = 14
+        if self.default_s10 is None:
+            self.s_registers.pop(10, None)
+        else:
+            self.s_registers[10] = self.default_s10
         self.dtr_mode = 2
         self.dcd_mode = 1
         self.echo = True
         self.verbose = True
         self.quiet = False
-        self.line_end = b"\r\n"
+        self.line_end = b"\r" if self.default_eol == "cr" else b"\r\n"
         self.petscii = False
         self.flow = FCT_DISABLED
         self.xon = True
@@ -341,10 +389,8 @@ class WiFiModem:
 
     def debug(self, event, data=None):
         if self.debug_io:
-            self.debug_seq += 1
-            suffix = "" if data is None else (
-                f" {len(data)} bytes {bytes(data)!r}\n    HEX: {bytes(data).hex(' ')}")
-            print(f"{time.monotonic() - self.log_t0:9.3f} IO #{self.debug_seq:06d} {event}{suffix}", flush=True)
+            suffix = "" if data is None else f" {len(data)} bytes {data!r}"
+            print(f"{time.monotonic() - self.log_t0:9.3f} IO {event}{suffix}", flush=True)
 
     def log_event(self, text):
         if self.log:
@@ -380,14 +426,11 @@ class WiFiModem:
     def reply(self, data):
         """The modem's own output (echo, results, messages)."""
         self.log_bytes("out", data)
-        self.debug("MODEM TX", data)
-        self.out(data, source="MODEM")
+        self.out(data)
 
-    def out(self, data, source="REMOTE"):
+    def out(self, data):
         """Everything for the retro machine goes through the paced queue."""
-        before = len(self.throttle.queue)
         self.throttle.queue += data
-        self.debug(f"QUEUE ADD {source} {before}->{len(self.throttle.queue)}", data)
         self.flush()
 
     def flush(self):
@@ -398,19 +441,18 @@ class WiFiModem:
     def update_dcd(self):
         active = self.dcd_mode == 0 or self.remote is not None
         if self.ip232_enabled and self.client and active != self.dcd:
-            self.client.sendall(bytes((255, int(active))))
-            self.debug(f"IP232 DCD {self.dcd} -> {active} pending={len(self.throttle.queue)}", bytes((255, int(active))))
+            self.throttle.controls.append((len(self.throttle.queue), bytes((255, int(active)))))
+            self.debug(f"IP232 DCD QUEUED {self.dcd} -> {active} pending={len(self.throttle.queue)}", bytes((255, int(active))))
             self.dcd = active
-            self.log_event(f"IP232 DCD {'ON' if active else 'OFF'}")
+            self.log_event(f"IP232 DCD queued {'ON' if active else 'OFF'}")
+            self.flush()
 
     def set_dtr(self, active):
         previous, self.dtr = self.dtr, active
-        self.debug(f"IP232 DTR {previous} -> {active} pending={len(self.throttle.queue)}")
         self.log_event(f"IP232 DTR {'ON' if active else 'OFF'}")
         if previous and not active:
             if self.dtr_mode == 1 and self.data_mode:
                 self.data_mode = False
-                self.debug(f"MODE -> COMMAND DTR pending={len(self.throttle.queue)}")
                 self.plus_count = 0
                 self.result("OK")
             elif self.dtr_mode in (2, 3):
@@ -634,7 +676,6 @@ class WiFiModem:
         """Into the call (ATD, ATO): its flow control replaces the ATF one,
         and output is released, as Zimodem's ZStream::switchTo does."""
         self.data_mode = True
-        self.debug(f"MODE -> STREAM pending={len(self.throttle.queue)} line_end={self.line_end!r}")
         self.plus_count = 0
         self.last_rx = time.monotonic()
         self.set_flow(self.remote_flow)
@@ -782,7 +823,7 @@ class WiFiModem:
             self.remote = socket.create_connection(endpoint, timeout=self.connect_timeout)
             if "S" in modifier:
                 self.remote = self.tls.wrap_socket(self.remote, server_hostname=host)
-            self.remote.settimeout(None)
+            self.remote.setblocking(False)
         except (OSError, ValueError) as e:
             print(f"[-] Connection failed to {host}:{port} -> {e}")
             if self.remote:
@@ -805,12 +846,17 @@ class WiFiModem:
 
     def hang_up(self, explicit=False):
         self.carrier_loss_deadline = None
+        self.eof_at = None
+        self.remote_tx.clear()
+        self.proxy_tx.clear()
+        self.tx_failed = False
         if self.remote or self.data_mode:
             self.log_event(f"hang up, {len(self.throttle.queue)} bytes still queued for the machine")
         if explicit and self.proxy_target:
             # Abort HTTP output on ATH, not on normal remote EOF.
-            self.debug("QUEUE DISCARD explicit ATH", self.throttle.queue)
             self.throttle.queue.clear()
+            self.throttle.controls.clear()
+            self.dcd = None
             self.xon = True
         if self.remote:
             if self.proxy_target:
@@ -829,7 +875,6 @@ class WiFiModem:
         self.proxy_buffer.clear()
         self.proxy_request_sent = False
         self.data_mode = False
-        self.debug(f"MODE -> COMMAND hangup pending={len(self.throttle.queue)}")
         self.plus_count = 0
         self.update_dcd()
 
@@ -866,7 +911,6 @@ class WiFiModem:
                 self.log_event(f"+++ escape, command mode, {len(self.throttle.queue)} bytes "
                                "still queued for the machine")
                 self.data_mode = False
-                self.debug(f"MODE -> COMMAND escape pending={len(self.throttle.queue)}")
                 self.result("OK")
             else:
                 esc_char = self.s_registers.get(2, ord('+'))
@@ -905,13 +949,12 @@ class WiFiModem:
 
     def to_remote(self, data):
         self.debug("SERIAL PAYLOAD", data)
-        if self.carrier_loss_deadline is not None:
+        if self.eof_at is not None or self.tx_failed:
             return  # TCP carrier is gone; keep modem state until S10 expires
         if self.proxy_target:
             if self.proxy_request_sent:
                 return  # one request per call
             self.proxy_buffer.extend(data)
-            self.debug(f"PROXY BUFFER pending={len(self.proxy_buffer)}")
             end = self.proxy_buffer.find(b"\r\n\r\n")
             if (end < 0 and len(self.proxy_buffer) > PROXY_HEADER_LIMIT) or end > PROXY_HEADER_LIMIT:
                 self.hang_up()
@@ -920,57 +963,89 @@ class WiFiModem:
             if end < 0:
                 return
             try:
-                self.debug("PROXY REQUEST BEFORE", self.proxy_buffer[:end+4])
                 data = self.rewrite_proxy_request(bytes(self.proxy_buffer[:end]))
-                self.debug("PROXY REQUEST AFTER", data)
-            except (ValueError, UnicodeError) as exc:
-                self.debug(f"PROXY REQUEST ERROR {exc!r}", self.proxy_buffer)
+            except (ValueError, UnicodeError):
                 self.hang_up()
                 self.result("NO CARRIER")
                 return
             self.proxy_buffer.clear()
             self.proxy_request_sent = True
+            self.proxy_tx.extend(data)
+            return
         if self.telnet:
             data = data.replace(b"\xff", b"\xff\xff")
+        self.queue_remote(data)
+
+    def queue_remote(self, data):
+        # Proxy headers are separately bounded; a rewritten header may exceed
+        # the configured streaming queue. Reject rather than silently truncate.
+        if self.tx_failed or self.eof_at is not None:
+            return
+        if len(self.remote_tx) + len(data) > self.tx_buffer:
+            self.debug("TCP TX queue overflow; aborting call")
+            self.hang_up(explicit=True)
+            self.result("NO CARRIER")
+            return
+        self.remote_tx.extend(data)
+
+    def pump_remote(self):
+        if not self.remote or not (self.remote_tx or self.proxy_tx) or self.tx_failed:
+            return
         try:
-            self.remote.sendall(data)
-            self.debug("TCP TX", data)
-        except OSError:
-            self.start_carrier_loss()
+            queue = self.proxy_tx if self.proxy_tx else self.remote_tx
+            n = self.remote.send(queue)
+            if not n:
+                raise OSError("remote socket closed")
+            self.debug("TCP TX", bytes(queue[:n]))
+            del queue[:n]
+        except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
+            return
+        except OSError as exc:
+            self.debug(f"TCP TX ERROR {exc!r}; awaiting receive EOF")
+            self.remote_tx.clear()
+            self.proxy_tx.clear()
+            self.tx_failed = True
 
     def start_carrier_loss(self):
-        if self.carrier_loss_deadline is not None:
+        if self.eof_at is not None:
             return
-        delay = self.s_registers[10]
-        self.carrier_loss_deadline = (float("inf") if delay == 255 else
-                                      time.monotonic() + delay / 10)
-        self.debug(f"S10 carrier loss: register={delay} pending={len(self.throttle.queue)}")
-        self.check_carrier_loss(time.monotonic())
+        self.eof_at = time.monotonic()
+        self.remote_tx.clear()
+        self.proxy_tx.clear()
+        self.check_carrier_loss(self.eof_at)
 
     def check_carrier_loss(self, now):
-        if self.carrier_loss_deadline is not None and now >= self.carrier_loss_deadline:
+        if self.eof_at is None:
+            return
+        pending = bool(self.throttle.queue or self.throttle.controls or self.throttle.wire)
+        if self.carrier_loss_deadline is None:
+            if self.carrier_loss == "drain" and pending:
+                if self.drain_timeout is None or now - self.eof_at < self.drain_timeout:
+                    return
+                # Timeout schedules carrier loss but never reorders wire bytes.
+            delay = self.s_registers.get(10, 0)
+            self.carrier_loss_deadline = float("inf") if delay == 255 else now + delay / 10
+            self.debug(f"S10 carrier loss: register={delay} pending={len(self.throttle.queue)}")
+        if now >= self.carrier_loss_deadline:
             self.debug(f"S10 expired pending={len(self.throttle.queue)}")
             self.hang_up()
             self.result("NO CARRIER")
 
     def remote_room(self):
-        """Read the remote host only while output flows and the queue has
-        room (Zimodem: 4 KB); otherwise TCP holds the host back."""
-        return not self.held() and len(self.throttle.queue) < OUT_BUFSIZE
+        return (not self.held() or self.profile != "zimodem") and (
+            len(self.throttle.queue) + len(self.throttle.wire) < self.rx_buffer)
 
     def remote_data(self):
         remote = self.remote
         try:
             # TLS: what arrived may not be a whole record yet: don't wait for it
-            remote.settimeout(0 if isinstance(remote, ssl.SSLSocket) else None)
-            data = remote.recv(min(self.read_size, OUT_BUFSIZE - len(self.throttle.queue)))
-        except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
+            remote.setblocking(False)
+            data = remote.recv(min(self.read_size, self.rx_buffer - len(self.throttle.queue) - len(self.throttle.wire)))
+        except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
             return
         except OSError as exc:
             self.debug(f"TCP RX ERROR {exc!r}")
             data = b""
-        finally:
-            remote.settimeout(None)
         if not data:
             self.debug(f"TCP EOF pending={len(self.throttle.queue)} held={self.held()}")
             print("[*] Remote host closed connection.")
@@ -983,13 +1058,10 @@ class WiFiModem:
             self.trace.flush()
         if self.telnet:
             data, reply = self.telnet.feed(data)
-            self.debug("TELNET RX DATA", data)
             if reply:
-                try:
-                    self.remote.sendall(reply)
-                    self.debug("TCP TX TELNET", reply)
-                except OSError:
-                    pass
+                self.queue_remote(reply)
+                if not self.remote:
+                    return
         if data:
             if self.petscii and not self.proxy_target:
                 data = ascii_to_petscii(data)
@@ -999,20 +1071,27 @@ class WiFiModem:
 
     def run_session(self, client, server):
         self.client = client
+        client.setblocking(False)
         self.ip232 = IP232()
         self.dtr = False
         self.dcd = None
-        self.update_dcd()
         self.cmdbuf.clear()
         self.throttle.queue.clear()
+        self.throttle.controls.clear()
+        self.throttle.wire.clear()
+        self.update_dcd()
         self.data_mode = False
         wifi = self.current_ssid if self.wifi_connected else "NOT CONNECTED"
-        self.send_info([f"{VERSION} (ESP8266)",
+        self.send_info([f"{VERSION} ({self.profile})",
                         f"BAUD: {self.baud} | WIFI: {wifi} | IP: {self.ip()}",
                         "READY"])
         while True:
-            watch = [client, server]
-            reading_remote = (self.remote and self.data_mode and self.carrier_loss_deadline is None
+            watch = [server]
+            # Reserve room for Telnet doubling and escape bytes.
+            room = self.tx_buffer - len(self.remote_tx)
+            if not self.data_mode or room >= 8:
+                watch.append(client)
+            reading_remote = (self.remote and self.data_mode and self.eof_at is None
                               and self.remote_room())
             if reading_remote:
                 watch.append(self.remote)
@@ -1020,14 +1099,20 @@ class WiFiModem:
             if self.carrier_loss_deadline is not None:
                 timeout = min(timeout, max(0, self.carrier_loss_deadline - time.monotonic()))
             due = None if self.held() else self.throttle.wait()
+            writers = []
             if due is not None:
-                timeout = min(timeout, due)
+                if due <= 0:
+                    writers.append(client)
+                else:
+                    timeout = min(timeout, due)
+            if self.remote and (self.remote_tx or self.proxy_tx):
+                writers.append(self.remote)
             # TLS: bytes already decrypted don't show in select
             pending = (reading_remote and isinstance(self.remote, ssl.SSLSocket)
                        and self.remote.pending() > 0)
             if pending:
                 timeout = 0
-            readable, _, _ = select.select(watch, [], [], timeout)
+            readable, writable, _ = select.select(watch, writers, [], timeout)
             now = time.monotonic()
             if server in readable:
                 other, addr = server.accept()
@@ -1040,7 +1125,10 @@ class WiFiModem:
             if self.data_mode:
                 self.check_escape(now)
             if client in readable:
-                data = client.recv(1024)
+                try:
+                    data = client.recv(min(1024, max(1, (room - 3) // 2)) if self.data_mode else 1)
+                except BlockingIOError:
+                    continue
                 self.debug("SERIAL RX WIRE", data)
                 if not data:
                     break
@@ -1050,20 +1138,18 @@ class WiFiModem:
                         self.set_dtr(event)
                         continue
                     data = event
-                    self.debug(f"SERIAL RX DATA mode={'STREAM' if self.data_mode else 'COMMAND'}", data)
                     for k, b in enumerate(data):
                         if self.data_mode:
-                            self.debug("STREAM RX DATA", data[k:])
                             self.client_data(data[k:], now)
                             break
                         self.log_bytes("in", bytes([b]))
                         if b == 13:
                             self.log_flush(force=True)
                         self.command_byte(b)
-                if self.ip232_enabled:
-                    self.debug(f"IP232 decoder escaped={self.ip232.escaped}")
             if reading_remote and self.remote and self.data_mode and (pending or self.remote in readable):
                 self.remote_data()
+            if self.remote and (self.remote_tx or self.proxy_tx):
+                self.pump_remote()
             self.flush()
             self.check_carrier_loss(time.monotonic())
             if self.data_mode:
@@ -1122,7 +1208,7 @@ def parse_proxy(value):
 def main():
     p = argparse.ArgumentParser(description="tcpser-style Wi-Fi modem emulator for retro computers")
     p.add_argument("-v", type=int, default=25232, help="TCP port the retro machine connects to (default 25232)")
-    p.add_argument("-s", type=int, default=1200, help="Baud rate to pace output at (0 = unlimited)")
+    p.add_argument("-s", type=int, default=None, help="Baud rate override (0 = unlimited)")
     p.add_argument("--bind", default="127.0.0.1",
                    help="Address to listen on (default 127.0.0.1; 0.0.0.0 exposes the relay to your network)")
     p.add_argument("--ssid", help="Start already joined to this Wi-Fi SSID")
@@ -1135,7 +1221,7 @@ def main():
                    help="Check certificates on secure calls (ATDS); Zimodem doesn't, so off by default")
     p.add_argument("--trace", help="Append the raw remote stream to this file")
     p.add_argument("--debug-io", action="store_true",
-                   help="Log full raw and hex I/O, queue sizes, mode changes, proxy and IP232 events (may contain secrets)")
+                   help="Log raw bidirectional I/O, queue sizes and IP232 events (may contain secrets)")
     p.add_argument("--log", action="store_true",
                    help="Print what the machine sends in command mode and the modem's own "
                         "replies (echo, results, messages), with mode changes")
@@ -1145,7 +1231,22 @@ def main():
                    help="Use raw TCP serial data instead")
     p.add_argument("--proxy", type=parse_proxy, metavar="HOST:PORT",
                    help="HTTP proxy for port 80 calls (phonebook and TLS bypass it)")
+    p.add_argument("--profile", choices=PROFILES, default="generic")
+    p.add_argument("--rx-buffer", type=int, help="Remote-to-machine payload threshold")
+    p.add_argument("--tx-buffer", type=int, help="Machine-to-remote queue capacity")
+    p.add_argument("--carrier-loss", choices=["eof", "drain"])
+    p.add_argument("--drain-timeout", type=float, help="Maximum wait before scheduling carrier loss")
+    p.add_argument("--s10", type=int, help="Enable/override S10 (0–255)")
+    p.add_argument("--eol", choices=["cr", "crlf"])
     args = p.parse_args()
+    if any(v is not None and v < 8 for v in (args.rx_buffer, args.tx_buffer)):
+        p.error("buffer sizes must be at least 8")
+    if args.s is not None and args.s < 0:
+        p.error("baud must be nonnegative")
+    if args.s10 is not None and not 0 <= args.s10 <= 255:
+        p.error("S10 must be 0–255")
+    if args.drain_timeout is not None and not 0 <= args.drain_timeout < float("inf"):
+        p.error("drain timeout must be finite and nonnegative")
 
     create_default_files()
     WiFiModem(args).serve(args.bind, args.v)

@@ -2,6 +2,9 @@
 
 This guide explains how to initialize, configure, operate, and update a Hayes-compatible WiFi modem (such as those based on ESP8266/ESP01 firmware like Zimodem) for the Commodore 64 and Commodore 128.
 
+This is a physical firmware reference, not the Python emulator command manual.
+For the supported emulator subset see [manual.md](manual.md).
+
 ---
 
 ## 1. Initialization & First-Time Setup
@@ -231,3 +234,29 @@ Set registers using `ATSn=v` (where `n` is the register number and `v` is the va
 | `ATS57` | `13` | **DSR** GPIO pin number. *(N/A on ESP01)* |
 | `ATS60` | `0` | When `> 0`, immediately saves active server listeners and restores them automatically on reboot (`0` to clear). |
 | `ATS61` | `5` | Timeout in seconds (`n > 0`) for network print job streams (`AT+PRINT`). |
+---
+
+## 7. Serial buffering and carrier behavior
+
+The Zimodem 4.0.3 source defines a 4096-byte serial output ring (4095 usable).
+The streaming loop checks serial output permission and available queue space
+before consuming TCP data. When the computer deasserts RTS (the modem's CTS
+input), TCP reads and serial output can pause; unread bytes remain in the
+network stack and TCP backpressure can reach the server. TCP buffer capacity
+depends on the platform. S40 is a packet-size setting, not the serial ring size.
+
+Connection-state evaluation considers unread TCP data and pending serial
+output, but stream exit and connection cleanup can affect DCD timing. This is
+not an unconditional guarantee of carrier remaining active until all bytes
+are physically transmitted. S10 is not implemented in the analyzed Zimodem
+firmware; the Python emulator implements its own Hayes-style S10 delay.
+
+Unlike physical GPIO signals, VICE IP232 carries DCD in-band with payload and
+does not transport RTS. See [IP232_ANALYSIS.md](IP232_ANALYSIS.md) for the
+transport comparison and limitations. These observations are source-based,
+not physical hardware measurements.
+
+Source: [Zimodem firmware](https://github.com/bozimmerman/Zimodem), especially
+[zstream.ino](https://github.com/bozimmerman/Zimodem/blob/master/zimodem/zstream.ino),
+[serout.h](https://github.com/bozimmerman/Zimodem/blob/master/zimodem/serout.h),
+and [wificlientnode.ino](https://github.com/bozimmerman/Zimodem/blob/master/zimodem/wificlientnode.ino).
