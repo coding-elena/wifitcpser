@@ -389,7 +389,9 @@ For socat directly connected to VICE (without this modem), use
 `TCP-LISTEN:25232,reuseaddr` instead of `TCP:127.0.0.1:25232,nodelay`
 and disable IP232 in VICE.
 
-## Transparent HTTP Proxy (RetroProxy)
+## Transparent HTTP Proxy (TimeBackProxy)
+
+Project: [TimeBackProxy](https://github.com/coding-elena/timebackproxy).
 
 With a version of wifitcpser supporting `--proxy HOST:PORT`, HTTP proxying
 is transparent to the retro browser or client. No browser proxy configuration
@@ -398,16 +400,16 @@ wifitcpser connects to the configured proxy instead and converts ordinary HTTP
 requests to proxy format using the original destination.
 
 ```text
-C64/C128 browser <-> VICE <-> wifitcpser <-> RetroProxy <-> Archive
+C64/C128 browser <-> VICE <-> wifitcpser <-> TimeBackProxy <-> Archive
                      IP232          HTTP           HTTPS
 ```
 
 ### Browse the historical web
 
-Start RetroProxy in one terminal (default port 8888):
+Start TimeBackProxy in one terminal (default port 8888):
 
 ```bash
-python3 retroproxy.py --date 1996 --info --textmode
+python3 timebackproxy.py --date 1996 --info --textmode
 ```
 
 Start the proxy-capable modem in another terminal:
@@ -429,12 +431,12 @@ For example, it can dial `ATD"www.altavista.com:80"` and send its usual
 conversion automatically. Phonebook calls and TLS calls bypass the proxy;
 ordinary calls to ports other than 80 are not redirected.
 
-RetroProxy retrieves archived pages from Wayback Machine or OoCities, not
+TimeBackProxy retrieves archived pages from Wayback Machine or OoCities, not
 from the live web. `--info` displays the actual capture date and `--textmode`
 simplifies HTML for older browsers. Capture availability may vary.
 
 To change the requested archive date, open `http://snapshot/1997` directly
-in the retro browser. RetroProxy handles this internal address without an
+in the retro browser. TimeBackProxy handles this internal address without an
 external DNS lookup.
 
 The proxy operates on the remote side, independently of IP232. Keep IP232

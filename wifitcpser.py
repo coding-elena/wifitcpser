@@ -260,7 +260,8 @@ class WiFiModem:
         self.ip232 = IP232()
         self.dtr = False
         self.dcd = None
-        self.profile = getattr(args, "profile", "generic")
+        self.profile_selected = getattr(args, "profile", None) is not None
+        self.profile = getattr(args, "profile", None) or "generic"
         rx, tx, baud, loss, s10, eol = PROFILES[self.profile]
         def option(name, default):
             value = getattr(args, name, None)
@@ -1166,6 +1167,8 @@ class WiFiModem:
         print(f"[*] {VERSION} listening on {bind}:{port}, {self.baud} baud, "
               f"Wi-Fi: {self.current_ssid or 'not connected'}, "
               f"serial: {'IP232' if self.ip232_enabled else 'raw TCP'}")
+        if self.profile_selected:
+            print(f"[*] Profile: {self.profile}")
         if self.proxy:
             print(f"[*] HTTP proxy: {self.proxy[0]}:{self.proxy[1]} (port 80, excluding phonebook)")
         if self.trace:
@@ -1231,7 +1234,8 @@ def main():
                    help="Use raw TCP serial data instead")
     p.add_argument("--proxy", type=parse_proxy, metavar="HOST:PORT",
                    help="HTTP proxy for port 80 calls (phonebook and TLS bypass it)")
-    p.add_argument("--profile", choices=PROFILES, default="generic")
+    p.add_argument("--profile", choices=PROFILES, default=None,
+                   help="Modem profile (default: generic)")
     p.add_argument("--rx-buffer", type=int, help="Remote-to-machine payload threshold")
     p.add_argument("--tx-buffer", type=int, help="Machine-to-remote queue capacity")
     p.add_argument("--carrier-loss", choices=["eof", "drain"])
