@@ -38,6 +38,14 @@ The default settings are:
 | `--proxy HOST:PORT` | off | Transparent HTTP proxy for ordinary port 80 calls; phonebook and TLS bypass it |
 | `--ip232` | on | Enable TCPSER-style IP232 on the serial connection |
 | `--no-ip232` | off | Use raw TCP instead of IP232 |
+| `--profile NAME` | generic | Select generic, zimodem or ultimate64 |
+| `--rx-buffer BYTES` | profile | Pause server reads at this threshold (minimum 8) |
+| `--tx-buffer BYTES` | profile | Limit queued output to the server (minimum 8) |
+| `--carrier-loss MODE` | profile | Start the carrier delay at EOF (eof) or after draining (drain) |
+| `--drain-timeout SEC` | off | Limit total drain time while preserving queued bytes |
+| `--drain-idle-timeout SEC` | off | Discard unsent call data after a pause in payload writes |
+| `--s10 N` | profile | Set carrier delay in tenths of a second, 0–255 |
+| `--eol MODE` | profile | Choose cr or crlf for modem replies |
 
 Examples:
 
@@ -56,13 +64,42 @@ At startup the emulator creates `wifi_list.txt` if it does not exist. A C64-styl
 address, and `READY` line, for example:
 
 ```text
-C64-WIFI-MODEM-EMU V1.2.0 (generic)
+C64-WIFI-MODEM-EMU V1.3.0 (generic)
 BAUD: 1200 | WIFI: NOT CONNECTED | IP: 0.0.0.0
 READY
 ```
 
 Multiple TCP clients are not allowed: while one client is connected, another
 client receives `BUSY`.
+
+### Modem profiles and overrides
+
+| Profile | RX threshold | TX queue | Baud | Carrier loss | S10 | EOL |
+| --- | ---: | ---: | ---: | --- | --- | --- |
+| generic (default) | 8192 | 8192 | 1200 | drain | 14 | CRLF |
+| zimodem | 4095 | 4096 | 1200 | drain | disabled | CRLF |
+| ultimate64 | 512 | 2048 | 38400 | eof | disabled | CR |
+
+
+RX and TX values are bytes. Select a profile with `--profile` and override
+individual settings as needed. Explicit `--s10` enables S10 on any profile.
+The ZiModem profile stops remote reads during XOFF. The other profiles
+continue reading until the RX threshold is reached.
+
+Serial and remote relay writes are nonblocking and retain partial writes.
+RX is a remote-read threshold, not a hard cap on all output; command responses
+and encoded batches can exceed it. TX overflow aborts the call rather than
+silently truncating; proxy request staging is separately bounded by the HTTP
+header limit. TLS handshake and dialing remain synchronous. TLS readiness
+edge cases and full VICE integration require further testing. Profiles share
+Hayes commands and do not emulate physical UART/ACIA FIFOs or GPIO timing.
+IP232 cannot communicate RTS directly. SwiftLink is an interface, not a profile.
+
+```bash
+python wifitcpser.py --profile zimodem -s 9600
+python wifitcpser.py --profile ultimate64
+python wifitcpser.py --profile generic --rx-buffer 16384 --s10 14
+```
 
 ---
 
@@ -282,7 +319,7 @@ As in Zimodem, XON/XOFF flow control lets a slow machine stop the modem:
 With XON/XOFF on, `$13` (XOFF) from the machine holds everything the modem
 sends it, and `$11` (XON) releases it. The modem keeps both bytes and never
 passes them on. In PETSCII, `$11` is cursor down and `$13` is HOME, so those
-keys can't be sent while XON/XOFF is on. While XOFF holds output, Zimodem stops remote reads immediately; other profiles continue until the configured threshold. Existing queued bytes remain pending. TCP backpressure eventually reaches the host; this
+keys can't be sent while XON/XOFF is on. While XOFF holds output, Zimodem stops remote reads immediately; other profiles continue until the configured threshold. Queued bytes normally wait for XON. A local abort or idle timeout releases XOFF and discards unsent call data. TCP backpressure eventually reaches the host; this
 is not a guarantee against transport errors or ACIA overruns.
 
 The `ATF` setting applies in command mode. A call has its own, as Zimodem
@@ -310,10 +347,39 @@ pause 1 second
 The call remains open. Use `ATO` to return to Stream Mode, or `ATH` to hang
 up. `ATH1` and other numbered hangup forms are not implemented.
 
-Normal remote EOF triggers the configured carrier-loss policy; expiry performs logical hangup, queues DCD OFF
-(if carrier follows the call), and queues `NO CARRIER` after pending payload.
-Explicit proxy ATH instead aborts queued proxy output. The serial TCP session
-remains open after a remote call ends. S10 starts at detected EOF or after Python queue drain, according to policy.
+After the server closes, the serial session stays open. With `AT&C1`,
+the modem queues DCD off behind any retained output, followed by
+`NO CARRIER` unless quiet mode is active. With `AT&C0`, DCD stays on.
+
+In `eof` mode the carrier delay starts at detected EOF. In `drain` mode
+it starts when the output queues empty or a drain timer expires. If S10
+is disabled there is no additional delay.
+
+#### Drain timers and cancellation
+Both timeout options are disabled by default. They apply only to
+`--carrier-loss drain` after the modem detects remote EOF. A full buffer
+can delay EOF detection while TCP reads are paused.
+
+- `--drain-timeout SEC` limits total waiting time and preserves queued data.
+- `--drain-idle-timeout SEC` discards unsent call data after SEC without a
+  successful payload write to the serial socket. Each successful partial
+  write restarts the timer. Zero skips the wait. Expiry releases XOFF.
+- If both are set, the first observed expiry starts S10. Idle takes priority
+  if both expire in the same polling cycle. Neither timer runs during S10.
+  An idle limit shorter than the interval between writes can truncate data.
+
+```bash
+python wifitcpser.py --profile generic --drain-idle-timeout 10
+```
+
+At 1200 baud a 4 KiB response can take about 34 seconds to send. The command
+above lets it finish as long as writes continue at intervals under 10 seconds.
+Socket acceptance cannot confirm that VICE or the C64 consumed the bytes.
+
+For direct and proxied calls, `ATH`, `ATH0`, DTR loss with `&D2` or `&D3`,
+`ATZ` and `AT&F` cancel both directions immediately, including during drain.
+The modem retains local replies and DCD events and finishes any IP232 escape
+already started. Bytes accepted by the OS cannot be recalled.
 
 ---
 
@@ -394,7 +460,7 @@ commands.
 | S0 | 0 | Stored; auto-answer is not implemented |
 | S1 | 0 | Stored; incoming ring counting is not implemented |
 | S2 | 43 | Escape character (`+`) |
-| S10 | 14 | Carrier-loss delay in 100 ms units; 0 immediate, 255 indefinite |
+| S10 | 14 for generic, otherwise disabled unless overridden | Carrier-loss delay in 100 ms units; 0 immediate, 255 indefinite |
 | S12 | 50 | Escape guard time in 20 ms units (1 second by default) |
 
 Use `ATSn=v` to set a supported register and `ATSn?` to query it.
@@ -532,45 +598,12 @@ status polling alone returns cached state. CTS/DSR are synthesized by VICE.
 The ACIA receive register holds one byte; leaving RTS active without servicing
 it can cause overrun. The Python remote-read threshold is profile dependent; OS TCP buffers are separate. Relay writes retain partial writes without blocking.
 
-Use `--debug-io` to distinguish `TCP EOF`, `S10 expired`, `IP232 DCD QUEUED`,
-`SERIAL TX`, `IP232 CONTROL TX` and `MODEM RESULT`. A generated result or
-queued carrier event is not proof of transmission. Even a successful socket
-write is not proof that VICE or the C64 consumed the bytes. Logs may contain
-credentials or private payloads.
+With `--debug-io`, look for `TCP RX PAUSED` and `TCP RX RESUMED` to
+diagnose backpressure. After `TCP EOF`, check for `DRAIN COMPLETE`,
+`DRAIN TIMEOUT` (data retained) or `DRAIN IDLE TIMEOUT` (data discarded).
+`HANGUP reason=` identifies a local abort. The `SERIAL TX` and
+`IP232 CONTROL TX` messages appear when bytes enter the wire buffer,
+before socket delivery. Logs may contain credentials and private data.
 
-See [IP232_ANALYSIS.md](IP232_ANALYSIS.md) for source references, implementation
-invariants and regression tests. Actual VICE runtime behavior remains to be tested.
-
-## Modem profiles and overrides
-
-| Profile | RX threshold | TX queue | Baud | Carrier loss | S10 | EOL |
-| --- | ---: | ---: | ---: | --- | --- | --- |
-| generic (default) | 8192 | 8192 | 1200 | drain | 14 | CRLF |
-| zimodem | 4095 | 4096 | 1200 | drain | unsupported | CRLF |
-| ultimate64 | 512 | 2048 | 38400 | eof | unsupported | CR |
-
-Use `--profile generic`, `--profile zimodem` or `--profile ultimate64`.
-Overrides: `--rx-buffer BYTES`, `--tx-buffer BYTES` (minimum 8), `-s BAUD`,
-`--carrier-loss eof|drain`, `--drain-timeout SEC`, `--s10 0..255`, and
-`--eol cr|crlf`. Explicit S10 enables the register on any profile. Reset restores
-configured S10 and EOL. Drain waits for the Python payload/control/wire queues,
-not the C64. EOF schedules loss immediately, subject to S10; both policies
-preserve wire ordering. Drain timeout schedules loss without discarding queued
-payload; it does not guarantee delivery by the deadline. S10=255 waits indefinitely.
-Zimodem stops remote reads during XOFF; other profiles buffer until threshold.
-
-Serial and remote relay writes are nonblocking and retain partial writes.
-RX is a remote-read threshold, not a hard cap on all output; command responses
-and encoded batches can exceed it. TX overflow aborts the call rather than
-silently truncating; proxy request staging is separately bounded by the HTTP
-header limit. TLS handshake and dialing remain synchronous. TLS readiness
-edge cases and full VICE integration require further testing. Profiles share
-Hayes commands and do not emulate physical UART/ACIA FIFOs or GPIO timing.
-IP232 cannot communicate RTS directly. SwiftLink is an interface, not a profile.
-
-```bash
-python wifitcpser.py --profile zimodem -s 9600
-python wifitcpser.py --profile ultimate64
-python wifitcpser.py --profile generic --rx-buffer 16384 --s10 14
-python -m unittest -v test_profiles test_ip232_order
-```
+See [IP232 analysis](IP232_ANALYSIS.md) for queue ordering, log interpretation
+and regression tests.

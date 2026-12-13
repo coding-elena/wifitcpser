@@ -53,7 +53,7 @@ from urllib.parse import urlsplit
 
 WIFI_LIST_FILE = "wifi_list.txt"
 DEFAULT_PHONEBOOK_FILE = "phonebook.txt"
-VERSION = "C64-WIFI-MODEM-EMU V1.2.0"
+VERSION = "C64-WIFI-MODEM-EMU V1.3.0"
 
 RESULT_CODES = {"OK": 0, "CONNECT": 1, "RING": 2, "NO CARRIER": 3,
                 "ERROR": 4, "BUSY": 7, "NO ANSWER": 8}
@@ -136,6 +136,27 @@ class Throttle:
         self.wire = bytearray()  # partially written encoded batch
         self.controls = []  # (payload bytes before event, raw IP232 bytes)
 
+        # One flag per queued byte distinguishes call data from local replies.
+        self.payload = bytearray()
+        self.wire_payload = False
+        self.half_escape = False
+        self.last_progress = None
+
+    def discard_payload(self):
+        """Keep local replies, DCD transitions and the tail of a started FF pair."""
+        dropped = sum(self.payload)
+        self.controls = [(pos - self.payload.count(1, 0, pos), event)
+                         for pos, event in self.controls]
+        self.queue[:] = bytes(b for i, b in enumerate(self.queue)
+                              if i >= len(self.payload) or not self.payload[i])
+        self.payload = bytearray(len(self.queue))
+        if self.wire_payload:
+            del self.wire[int(self.half_escape):]
+            self.wire_payload = False
+            self.half_escape = False
+            self.next_free = 0
+        return dropped
+
     def pump(self, sock, encode=bytes, debug=None):
         while self.queue or self.controls or self.wire:
             if self.wire:
@@ -144,15 +165,22 @@ class Throttle:
                         n = sock.send(self.wire)
                         if not n:
                             raise OSError("serial socket closed")
+                        if self.wire_payload:
+                            self.last_progress = time.monotonic()
+                            if encode is IP232.encode:
+                                self.half_escape ^= bool(self.wire.count(255, 0, n) % 2)
                         del self.wire[:n]
                     else:  # simple test sinks
                         sock.sendall(self.wire)
+                        if self.wire_payload:
+                            self.last_progress = time.monotonic()
                         self.wire.clear()
                 except BlockingIOError:
                     return
                 continue
             if self.controls and self.controls[0][0] == 0:
                 _, wire = self.controls.pop(0)
+                self.wire_payload = False
                 self.wire.extend(wire)
                 if debug:
                     debug("IP232 CONTROL TX", wire)
@@ -161,7 +189,13 @@ class Throttle:
             if self.cps and self.next_free > now:
                 return
             limit = min(self.batch, self.controls[0][0]) if self.controls else self.batch
+            self.wire_payload = bool(self.payload and self.payload[0])
+            self.half_escape = False
+            boundary = self.payload.find(bytes([int(not self.wire_payload)]), 0, limit)
+            if boundary > 0:
+                limit = boundary
             part = bytes(self.queue[:limit])
+            del self.payload[:len(part)]
             del self.queue[:len(part)]
             self.controls = [(offset - len(part), wire) for offset, wire in self.controls]
             wire = encode(part)
@@ -273,6 +307,8 @@ class WiFiModem:
         self.default_s10 = option("s10", s10)
         self.default_eol = option("eol", eol)
         self.drain_timeout = option("drain_timeout", None)
+        self.drain_idle_timeout = option("drain_idle_timeout", None)
+        self.rx_paused = False
         self.remote_tx = bytearray()
         self.proxy_tx = bytearray()
         self.eof_at = None
@@ -429,8 +465,9 @@ class WiFiModem:
         self.log_bytes("out", data)
         self.out(data)
 
-    def out(self, data):
+    def out(self, data, payload=False):
         """Everything for the retro machine goes through the paced queue."""
+        self.throttle.payload.extend(bytes([payload]) * len(data))
         self.throttle.queue += data
         self.flush()
 
@@ -458,7 +495,7 @@ class WiFiModem:
                 self.result("OK")
             elif self.dtr_mode in (2, 3):
                 had_call = self.remote is not None
-                self.hang_up()
+                self.hang_up(explicit=True, reason="DTR")
                 if self.dtr_mode == 3:
                     self.reset_settings()
                     self.update_dcd()
@@ -652,7 +689,7 @@ class WiFiModem:
             if v == 0:
                 self.hang_up(explicit=True)
         elif ch in ("Z", "&F"):
-            self.hang_up()
+            self.hang_up(explicit=True, reason="reset")
             self.reset_settings()
             self.update_dcd()
         elif ch == "I":
@@ -845,7 +882,18 @@ class WiFiModem:
         self.update_dcd()
         self.result("CONNECT")
 
-    def hang_up(self, explicit=False):
+    def cancel_output(self, reason):
+        wire_before = len(self.throttle.wire)
+        dropped = self.throttle.discard_payload()
+        self.xon = True
+        self.debug(f"{reason} rx_queued_discarded={dropped} "
+                   f"wire_bytes_discarded={wire_before - len(self.throttle.wire)}")
+
+    def hang_up(self, explicit=False, reason="ATH"):
+        self.rx_paused = False
+        if explicit:
+            self.cancel_output(f"HANGUP reason={reason} tx_discarded="
+                               f"{len(self.remote_tx) + len(self.proxy_tx) + len(self.proxy_buffer)}")
         self.carrier_loss_deadline = None
         self.eof_at = None
         self.remote_tx.clear()
@@ -853,12 +901,6 @@ class WiFiModem:
         self.tx_failed = False
         if self.remote or self.data_mode:
             self.log_event(f"hang up, {len(self.throttle.queue)} bytes still queued for the machine")
-        if explicit and self.proxy_target:
-            # Abort HTTP output on ATH, not on normal remote EOF.
-            self.throttle.queue.clear()
-            self.throttle.controls.clear()
-            self.dcd = None
-            self.xon = True
         if self.remote:
             if self.proxy_target:
                 try:
@@ -984,7 +1026,7 @@ class WiFiModem:
             return
         if len(self.remote_tx) + len(data) > self.tx_buffer:
             self.debug("TCP TX queue overflow; aborting call")
-            self.hang_up(explicit=True)
+            self.hang_up(explicit=True, reason="TX overflow")
             self.result("NO CARRIER")
             return
         self.remote_tx.extend(data)
@@ -1011,6 +1053,9 @@ class WiFiModem:
         if self.eof_at is not None:
             return
         self.eof_at = time.monotonic()
+        self.throttle.last_progress = self.eof_at
+        if self.carrier_loss == "drain":
+            self.debug(f"DRAIN START pending={len(self.throttle.queue)}")
         self.remote_tx.clear()
         self.proxy_tx.clear()
         self.check_carrier_loss(self.eof_at)
@@ -1021,9 +1066,15 @@ class WiFiModem:
         pending = bool(self.throttle.queue or self.throttle.controls or self.throttle.wire)
         if self.carrier_loss_deadline is None:
             if self.carrier_loss == "drain" and pending:
-                if self.drain_timeout is None or now - self.eof_at < self.drain_timeout:
+                idle = self.drain_idle_timeout
+                if idle is not None and now - self.throttle.last_progress >= idle:
+                    self.cancel_output("DRAIN IDLE TIMEOUT")
+                elif self.drain_timeout is None or now - self.eof_at < self.drain_timeout:
                     return
-                # Timeout schedules carrier loss but never reorders wire bytes.
+                else:
+                    self.debug("DRAIN TIMEOUT preserving queued output")
+            elif self.carrier_loss == "drain":
+                self.debug("DRAIN COMPLETE")
             delay = self.s_registers.get(10, 0)
             self.carrier_loss_deadline = float("inf") if delay == 255 else now + delay / 10
             self.debug(f"S10 carrier loss: register={delay} pending={len(self.throttle.queue)}")
@@ -1033,8 +1084,13 @@ class WiFiModem:
             self.result("NO CARRIER")
 
     def remote_room(self):
-        return (not self.held() or self.profile != "zimodem") and (
-            len(self.throttle.queue) + len(self.throttle.wire) < self.rx_buffer)
+        used = len(self.throttle.queue) + len(self.throttle.wire)
+        paused = used >= self.rx_buffer or (self.held() and self.profile == "zimodem")
+        if paused != self.rx_paused:
+            self.rx_paused = paused
+            state = "PAUSED" if paused else "RESUMED"
+            self.debug(f"TCP RX {state} buffer={used}/{self.rx_buffer}")
+        return not paused
 
     def remote_data(self):
         remote = self.remote
@@ -1066,7 +1122,7 @@ class WiFiModem:
         if data:
             if self.petscii and not self.proxy_target:
                 data = ascii_to_petscii(data)
-            self.out(data)
+            self.out(data, payload=True)
 
     # ---------- server ----------
 
@@ -1077,9 +1133,7 @@ class WiFiModem:
         self.dtr = False
         self.dcd = None
         self.cmdbuf.clear()
-        self.throttle.queue.clear()
-        self.throttle.controls.clear()
-        self.throttle.wire.clear()
+        self.throttle = Throttle(self.baud)
         self.update_dcd()
         self.data_mode = False
         wifi = self.current_ssid if self.wifi_connected else "NOT CONNECTED"
@@ -1239,6 +1293,8 @@ def main():
     p.add_argument("--rx-buffer", type=int, help="Remote-to-machine payload threshold")
     p.add_argument("--tx-buffer", type=int, help="Machine-to-remote queue capacity")
     p.add_argument("--carrier-loss", choices=["eof", "drain"])
+    p.add_argument("--drain-idle-timeout", type=float, metavar="SEC",
+                   help="Discard pending call data after SEC without payload writes during EOF drain (default off)")
     p.add_argument("--drain-timeout", type=float, help="Maximum wait before scheduling carrier loss")
     p.add_argument("--s10", type=int, help="Enable/override S10 (0–255)")
     p.add_argument("--eol", choices=["cr", "crlf"])
@@ -1249,6 +1305,8 @@ def main():
         p.error("baud must be nonnegative")
     if args.s10 is not None and not 0 <= args.s10 <= 255:
         p.error("S10 must be 0–255")
+    if args.drain_idle_timeout is not None and not 0 <= args.drain_idle_timeout < float("inf"):
+        p.error("drain idle timeout must be finite and nonnegative")
     if args.drain_timeout is not None and not 0 <= args.drain_timeout < float("inf"):
         p.error("drain timeout must be finite and nonnegative")
 
