@@ -67,7 +67,8 @@ from urllib.parse import urlsplit
 WIFI_LIST_FILE = "wifi_list.txt"
 DEFAULT_PHONEBOOK_FILE = "phonebook.txt"
 VERSION = "C64-WIFI-MODEM-EMU V1.3.0"
-ZIMODEM_VERSION = "Zimodem"
+ZIMODEM_VERSION = "Zimodem Firmware v4.0.3"
+ZIMODEM_HW_INFO = "sdk=2.2.2-dev(38a443e) chipid=1458190 cpu@80 totsize=4096k ssize=360k fsize=1907k speed=40m"
 SIXFOUR_VERSION = "WiFi SIXFOUR (c64wifi2021)"
 
 RESULT_CODES = {"OK": 0, "CONNECT": 1, "RING": 2, "NO CARRIER": 3,
@@ -439,12 +440,18 @@ class WiFiModem:
                         nets.append((parts[0], parts[1], parts[2] if len(parts) > 2 else ""))
         return nets
 
+    def zimodem_banner(self):
+        if self.wifi_connected:
+            status = f"CONNECTED TO {self.current_ssid} ({self.ip()})"
+        else:
+            status = "INITIALIZED"
+        return [ZIMODEM_VERSION, ZIMODEM_HW_INFO, status, "READY"]
+
     def session_banner(self):
         if self.profile == "ultimate64":
             return []
         if self.profile == "zimodem":
-            status = f"CONNECTED TO {self.current_ssid} ({self.ip()})" if self.wifi_connected else "WIFI DISCONNECTED"
-            return [ZIMODEM_VERSION, status, "READY"]
+            return self.zimodem_banner()
         if self.profile == "sixfour":
             status = f"WIFI: {self.current_ssid} ({self.ip()})" if self.wifi_connected else "WIFI: DISCONNECTED"
             return [SIXFOUR_VERSION, status, "READY"]
@@ -921,8 +928,11 @@ class WiFiModem:
 
     def info(self, n):
         if n == 0:
-            wifi = f"CONNECTED ({self.current_ssid})" if self.wifi_connected else "DISCONNECTED"
-            self.send_info([VERSION, f"WIFI: {wifi}", f"IP: {self.ip()}"])
+            if self.profile == "zimodem":
+                self.send_info(self.zimodem_banner())
+            else:
+                wifi = f"CONNECTED ({self.current_ssid})" if self.wifi_connected else "DISCONNECTED"
+                self.send_info([VERSION, f"WIFI: {wifi}", f"IP: {self.ip()}"])
         elif n == 2:
             self.send_info([f"{self.ip()}"])
         elif n == 3:
