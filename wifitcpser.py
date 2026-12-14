@@ -3,15 +3,16 @@
 C64-WIFI-MODEM-EMU - a tcpser-style Commodore 64 Wi-Fi modem card emulator.
 
 This program emulates a C64 Wi-Fi modem card with a Zimodem-compatible
-firmware interface for Hayes-style AT commands. It implements a practical
-subset of that command interface; it is not the original Zimodem firmware.
+firmware interface for Hayes-style AT commands, as well as a WiFi SIXFOUR
+(c64wifi2021) command profile via --profile sixfour. It implements a
+practical subset of those command interfaces; it is not the original firmware.
 
 The retro computer (or an emulator such as VICE with its RS-232 interface
 pointed at this TCP port) talks to this program as if it were the serial
 line of a Wi-Fi modem card. AT commands are handled locally; ATD opens an
 outgoing TCP connection and relays data both ways, paced at the set baud.
 
-Commands
+Commands (zimodem / generic / ultimate64)
   AT                      OK
   ATI  ATI2 ATI3 ATI6     ident / IP / access point / MAC
   ATW                     list Wi-Fi networks (wifi_list.txt)
@@ -28,6 +29,18 @@ Commands
   AT&P0/1                 PETSCII off/on for the modem's own messages
   ATF0-4  AT&K0-4         flow control (see below)
   A/                      repeat last command
+
+Commands (sixfour)
+  AT?                     command help summary
+  ATI  AT&V  AT&W         status / settings / save settings
+  AT$SSID=...  AT$PASS=.. set Wi-Fi SSID / password
+  ATC0 / ATC1             disconnect / connect Wi-Fi
+  AT$SB=...               ignored (no-op), replies OK
+  ATDT host[:port]        dial TCP host (default port 23)
+  ATDSn                   dial phonebook entry n (0-9)
+  ATGEThttp(s)://...      HTTP/HTTPS GET, streaming response body
+  AT&K0/1/2               0: none, 1: RTS/CTS, 2: XON/XOFF
+  AT&P0/1                 pin polarity (0=INV, 1=NORM)
 Several commands can share one line, e.g. ATE0V1Q0.
 
 Flow control, as Zimodem does it: ATF0 RTS/CTS, ATF1 XON/XOFF, ATF2/3
@@ -54,6 +67,8 @@ from urllib.parse import urlsplit
 WIFI_LIST_FILE = "wifi_list.txt"
 DEFAULT_PHONEBOOK_FILE = "phonebook.txt"
 VERSION = "C64-WIFI-MODEM-EMU V1.3.0"
+ZIMODEM_VERSION = "Zimodem"
+SIXFOUR_VERSION = "WiFi SIXFOUR (c64wifi2021)"
 
 RESULT_CODES = {"OK": 0, "CONNECT": 1, "RING": 2, "NO CARRIER": 3,
                 "ERROR": 4, "BUSY": 7, "NO ANSWER": 8}
@@ -121,7 +136,9 @@ PROFILES = {
     "generic": (8192, 8192, 1200, "drain", 14, "crlf"),
     "zimodem": (4095, 4096, 1200, "drain", None, "crlf"),
     "ultimate64": (512, 2048, 38400, "eof", None, "cr"),
+    "sixfour": (8192, 8192, 300, "drain", 14, "crlf"),
 }
+
 
 class Throttle:
     """A queue of output for the retro machine, paced at about baud/10 bytes
@@ -297,9 +314,11 @@ class WiFiModem:
         self.profile_selected = getattr(args, "profile", None) is not None
         self.profile = getattr(args, "profile", None) or "generic"
         rx, tx, baud, loss, s10, eol = PROFILES[self.profile]
+
         def option(name, default):
             value = getattr(args, name, None)
             return default if value is None else value
+
         self.baud = option("s", baud)
         self.rx_buffer = option("rx_buffer", rx)
         self.tx_buffer = option("tx_buffer", tx)
@@ -341,6 +360,9 @@ class WiFiModem:
         # Wi-Fi state survives client reconnects, like a powered-on card.
         self.wifi_connected = bool(args.ssid)
         self.current_ssid = args.ssid or ""
+        self.pending_ssid = args.ssid or ""
+        self.pending_pass = ""
+        self.pin_polarity = 1
 
         self.client = None
         self.remote = None
@@ -350,7 +372,7 @@ class WiFiModem:
         self.data_mode = False
         self.cmdbuf = bytearray()
         self.last_cmd = ""
-        
+
         # Escape sequence & S-Register tracking
         self.s_registers = {
             0: 0,           # S0: auto answer ring count (0 = disabled)
@@ -380,6 +402,7 @@ class WiFiModem:
         self.petscii = False
         self.flow = FCT_DISABLED
         self.xon = True
+        self.pin_polarity = 1
 
     def load_phonebook(self, entries):
         files = [e[1:] if e.startswith("@") else e for e in entries if "=" not in e]
@@ -415,6 +438,20 @@ class WiFiModem:
                     if len(parts) >= 2 and parts[0]:
                         nets.append((parts[0], parts[1], parts[2] if len(parts) > 2 else ""))
         return nets
+
+    def session_banner(self):
+        if self.profile == "ultimate64":
+            return []
+        if self.profile == "zimodem":
+            status = f"CONNECTED TO {self.current_ssid} ({self.ip()})" if self.wifi_connected else "WIFI DISCONNECTED"
+            return [ZIMODEM_VERSION, status, "READY"]
+        if self.profile == "sixfour":
+            status = f"WIFI: {self.current_ssid} ({self.ip()})" if self.wifi_connected else "WIFI: DISCONNECTED"
+            return [SIXFOUR_VERSION, status, "READY"]
+        wifi = self.current_ssid if self.wifi_connected else "NOT CONNECTED"
+        return [f"{VERSION} ({self.profile})",
+                f"BAUD: {self.baud} | WIFI: {wifi} | IP: {self.ip()}",
+                "READY"]
 
     # ---------- output to the retro machine ----------
 
@@ -565,12 +602,177 @@ class WiFiModem:
             else:
                 self.result("ERROR")
 
+    def execute_sixfour(self, line):
+        body = line[2:].lstrip()
+        upper = body.upper()
+
+        if upper.startswith("GET"):
+            url_str = body[3:].strip()
+            self.http_get(url_str)
+            return
+
+        if upper.startswith("$SB"):
+            # Explicitly ignored: no baud or throttle change, reply OK.
+            self.result("OK")
+            return
+
+        if upper.startswith("$SSID="):
+            self.pending_ssid = body[6:].strip().strip('"')
+            self.result("OK")
+            return
+
+        if upper.startswith("$PASS="):
+            self.pending_pass = body[6:].strip().strip('"')
+            self.result("OK")
+            return
+
+        if upper in ("C0", "C1"):
+            if upper == "C0":
+                self.hang_up()
+                self.wifi_connected = False
+                self.current_ssid = ""
+                self.result("OK")
+            else:
+                ssid = self.pending_ssid or self.current_ssid
+                if not ssid:
+                    self.result("ERROR")
+                    return
+                nets = {n[0]: n for n in self.read_wifi_list()}
+                if nets and ssid not in nets:
+                    self.send_info(["NETWORK NOT FOUND"])
+                    self.result("ERROR")
+                    return
+                if ssid in nets and nets[ssid][2] == "*" and not self.pending_pass:
+                    self.send_info(["PASSWORD REQUIRED"])
+                    self.result("ERROR")
+                    return
+                self.hang_up()
+                self.send_info([f"CONNECTING TO {ssid}..."])
+                time.sleep(1)
+                self.current_ssid = ssid
+                self.wifi_connected = True
+                self.send_info([f"CONNECTED (IP: {self.ip()})"])
+                self.result("OK")
+            return
+
+        if upper == "?":
+            self.send_info([
+                "AT?          : HELP",
+                "ATI          : INFO",
+                "AT$SSID=...  : SET SSID",
+                "AT$PASS=...  : SET PASS",
+                "ATC0 / ATC1  : WIFI OFF / ON",
+                "AT$SB=...    : SET BAUD (NO-OP)",
+                "AT&K0/1/2    : FLOW NONE/HW/SW",
+                "AT&P0/1      : PIN POLARITY",
+                "AT&V / AT&W  : VIEW / SAVE",
+                "ATDT / ATDSn : DIAL / SPEED DIAL",
+                "ATGET<URL>   : HTTP/HTTPS GET",
+                "+++          : COMMAND MODE",
+            ])
+            self.result("OK")
+            return
+
+        # Speed dial ATDSn (0-9)
+        if upper.startswith("DS") and len(upper) > 2 and upper[2:].isdigit():
+            slot = upper[2:]
+            target = self.phonebook.get(slot) or self.phonebook.get("S" + slot)
+            if not target:
+                self.result("NO CARRIER")
+                return
+            self.dial(target)
+            return
+
+        # Standard chained AT commands with SIXFOUR overrides
+        s, i = body, 0
+        while i < len(s):
+            ch = s[i].upper()
+            i += 1
+            if ch == " ":
+                continue
+            if ch == "D":
+                self.dial(s[i:])
+                return
+            if ch == "&":
+                if i >= len(s):
+                    self.result("ERROR")
+                    return
+                amp_ch = "&" + s[i].upper()
+                i += 1
+                j = i
+                while j < len(s) and s[j].isdigit():
+                    j += 1
+                n = int(s[i:j]) if j > i else None
+                i = j
+                if amp_ch == "&K":
+                    v = n or 0
+                    if v == 0:
+                        self.set_flow(FCT_DISABLED)
+                    elif v == 1:
+                        self.set_flow(FCT_RTSCTS)
+                    elif v == 2:
+                        self.set_flow(FCT_NORMAL)
+                    else:
+                        self.result("ERROR")
+                        return
+                    continue
+                if amp_ch == "&P":
+                    v = 1 if n is None else n
+                    if v not in (0, 1):
+                        self.result("ERROR")
+                        return
+                    self.pin_polarity = v
+                    continue
+                if amp_ch == "&V":
+                    flow_name = {FCT_DISABLED: "NONE", FCT_RTSCTS: "HW", FCT_NORMAL: "SW"}.get(self.flow, "NONE")
+                    self.send_info([
+                        f"BAUD: {self.baud}",
+                        f"SSID: {self.pending_ssid or self.current_ssid or 'NONE'}",
+                        f"FLOW: {flow_name}",
+                        f"PIN POLARITY: {self.pin_polarity}",
+                        f"ECHO: {int(self.echo)} VERBOSE: {int(self.verbose)}",
+                    ])
+                    continue
+                if amp_ch == "&W":
+                    continue
+                stop = self.apply(amp_ch, n)
+                if stop is not None:
+                    if stop:
+                        self.result(stop)
+                    return
+                continue
+
+            j = i
+            while j < len(s) and s[j].isdigit():
+                j += 1
+            n = int(s[i:j]) if j > i else None
+            i = j
+            if ch == "I":
+                self.send_info([
+                    SIXFOUR_VERSION,
+                    f"BAUD: {self.baud}",
+                    f"WIFI: {'CONNECTED (' + self.current_ssid + ')' if self.wifi_connected else 'DISCONNECTED'}",
+                    f"IP: {self.ip()}",
+                    f"MAC: {get_mac_address()}",
+                ])
+                continue
+            stop = self.apply(ch, n)
+            if stop is not None:
+                if stop:
+                    self.result(stop)
+                return
+
+        self.result("OK")
+
     def execute(self, line, raw_line):
         print(f"[CMD] {raw_line.decode('ascii', errors='ignore')}")
         if line[:2].upper() != "AT":
             self.result("ERROR")
             return
         self.last_cmd = line
+        if self.profile == "sixfour":
+            self.execute_sixfour(line)
+            return
         s, i = line[2:], 0
         while i < len(s):
             ch = s[i].upper()
@@ -616,7 +818,6 @@ class WiFiModem:
     def handle_s_register(self, sub: str) -> str:
         """Handles ATSn, ATSn?, ATSn=v, AT=v, ATS?."""
         if not sub:
-            # Just 'ATS' queries the last accessed register
             reg = self.last_accessed_register
             val = self.s_registers.get(reg, 0)
             self.send_info([str(val)])
@@ -771,6 +972,71 @@ class WiFiModem:
         else:
             self.result("ERROR")
 
+    # ---------- HTTP/HTTPS GET (SIXFOUR ATGET) ----------
+
+    def http_get(self, raw_url):
+        if not self.wifi_connected:
+            self.result("NO CARRIER")
+            return
+        url = raw_url.strip().strip('"')
+        if not url.lower().startswith(("http://", "https://")):
+            url = "http://" + url
+        try:
+            parsed = urlsplit(url)
+        except ValueError:
+            self.result("ERROR")
+            return
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname
+        if scheme not in ("http", "https") or not host:
+            self.result("ERROR")
+            return
+        default_port = 443 if scheme == "https" else 80
+        port = parsed.port or default_port
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
+
+        use_proxy = self.proxy is not None and scheme == "http" and port == 80
+        endpoint = self.proxy if use_proxy else (host, port)
+        req_target = url if use_proxy else path
+        request = (
+            f"GET {req_target} HTTP/1.0\r\n"
+            f"Host: {host if port == default_port else f'{host}:{port}'}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii", "replace")
+
+        sock = None
+        try:
+            sock = socket.create_connection(endpoint, timeout=self.connect_timeout)
+            if scheme == "https":
+                sock = self.tls.wrap_socket(sock, server_hostname=host)
+            sock.settimeout(self.connect_timeout)
+            sock.sendall(request)
+            chunks = bytearray()
+            while True:
+                data = sock.recv(4096)
+                if not data:
+                    break
+                chunks.extend(data)
+        except OSError as exc:
+            print(f"[-] ATGET failed for {url}: {exc}")
+            self.result("NO CARRIER")
+            return
+        finally:
+            if sock:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+        raw_resp = bytes(chunks)
+        header_end = raw_resp.find(b"\r\n\r\n")
+        body = raw_resp[header_end + 4:] if header_end != -1 else raw_resp
+        if body:
+            self.out(body, payload=True)
+        self.result("OK")
+
     # ---------- dialling ----------
 
     def should_proxy(self, host, port, modifier, from_phonebook=False):
@@ -789,15 +1055,13 @@ class WiFiModem:
         candidates = [(target[i:].strip(), target[:i].upper()) for i in range(k + 1)]
         self.resolve_error = None
         if self.proxy and target[:1].upper() == "T":
-            # ATDT is the conventional tone dial prefix. A literal hostname
-            # beginning with T can be quoted to avoid ambiguity.
             candidates.sort(key=lambda item: (item[0].strip('"').strip() not in self.phonebook,
                                               not item[1].startswith("T"), len(item[1])))
         else:
             candidates.sort(key=lambda item: item[0].strip('"').strip() not in self.phonebook)
         for cand, modifier in candidates:
             cand = cand.strip('"').strip()
-            if not cand or '"' in cand:     # modifiers before a quoted host
+            if not cand or '"' in cand:
                 continue
             from_phonebook = cand in self.phonebook
             if from_phonebook:
@@ -812,8 +1076,6 @@ class WiFiModem:
                 port = int(port_str)
             if not host or not 1 <= port <= 65535:
                 continue
-            # Explicit quoted modifiers and phonebook numbers are unambiguous.
-            # For unquoted HTTP hostnames, prefer the literal hostname.
             if self.should_proxy(host, port, modifier, from_phonebook):
                 if not any(c.isspace() or c in '/?#@"' for c in host):
                     return host, port, modifier, from_phonebook
@@ -821,7 +1083,6 @@ class WiFiModem:
             try:
                 socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
             except (socket.gaierror, UnicodeError) as e:
-                # the last one tried, for the log
                 self.resolve_error = (f"{host}:{port}", f"{host}: {e}")
                 continue
             return host, port, modifier, from_phonebook
@@ -844,7 +1105,7 @@ class WiFiModem:
             self.result("NO CARRIER")
             return
         host, port, modifier, from_phonebook = found
-        if "P" in modifier:
+        if self.profile != "sixfour" and "P" in modifier:
             self.petscii = True
         if "R" in modifier or ("X" not in modifier and self.flow == FCT_RTSCTS):
             flow = FCT_RTSCTS
@@ -1020,8 +1281,6 @@ class WiFiModem:
         self.queue_remote(data)
 
     def queue_remote(self, data):
-        # Proxy headers are separately bounded; a rewritten header may exceed
-        # the configured streaming queue. Reject rather than silently truncate.
         if self.tx_failed or self.eof_at is not None:
             return
         if len(self.remote_tx) + len(data) > self.tx_buffer:
@@ -1095,7 +1354,6 @@ class WiFiModem:
     def remote_data(self):
         remote = self.remote
         try:
-            # TLS: what arrived may not be a whole record yet: don't wait for it
             remote.setblocking(False)
             data = remote.recv(min(self.read_size, self.rx_buffer - len(self.throttle.queue) - len(self.throttle.wire)))
         except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
@@ -1136,13 +1394,11 @@ class WiFiModem:
         self.throttle = Throttle(self.baud)
         self.update_dcd()
         self.data_mode = False
-        wifi = self.current_ssid if self.wifi_connected else "NOT CONNECTED"
-        self.send_info([f"{VERSION} ({self.profile})",
-                        f"BAUD: {self.baud} | WIFI: {wifi} | IP: {self.ip()}",
-                        "READY"])
+        banner = self.session_banner()
+        if banner:
+            self.send_info(banner)
         while True:
             watch = [server]
-            # Reserve room for Telnet doubling and escape bytes.
             room = self.tx_buffer - len(self.remote_tx)
             if not self.data_mode or room >= 8:
                 watch.append(client)
@@ -1162,7 +1418,6 @@ class WiFiModem:
                     timeout = min(timeout, due)
             if self.remote and (self.remote_tx or self.proxy_tx):
                 writers.append(self.remote)
-            # TLS: bytes already decrypted don't show in select
             pending = (reading_remote and isinstance(self.remote, ssl.SSLSocket)
                        and self.remote.pending() > 0)
             if pending:
@@ -1176,7 +1431,6 @@ class WiFiModem:
                     other.sendall(b"\r\nBUSY\r\n")
                 finally:
                     other.close()
-            # Recognize an expired escape guard before processing new AT bytes.
             if self.data_mode:
                 self.check_escape(now)
             if client in readable:
