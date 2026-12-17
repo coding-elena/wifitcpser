@@ -5,7 +5,7 @@ import threading
 import time
 import unittest
 
-from wifitcpser import WiFiModem, OUT_BUFSIZE, IP232
+from wifitcpser import WiFiModem, IP232
 
 XON, XOFF = b"\x11", b"\x13"
 
@@ -128,7 +128,7 @@ class FlowControl(unittest.TestCase):
         time.sleep(0.1)
         threading.Thread(target=remote.send, args=(b"x" * 200000,), daemon=True).start()
         time.sleep(0.5)
-        self.assertLessEqual(len(self.modem.throttle.queue), OUT_BUFSIZE)
+        self.assertLessEqual(len(self.modem.throttle.queue), self.modem.rx_buffer)
         self.c.sendall(XON)
         got = bytearray()
         self.c.settimeout(2)

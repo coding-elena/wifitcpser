@@ -1,3 +1,4 @@
-HOME,-55,*
-BBS1,-62,*
-PUBLIC,-80,
+home,-55,*
+bbs1,-62,*
+public,-80,
+free,-72,

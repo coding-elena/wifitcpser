@@ -2,13 +2,20 @@
 
 Dial a BBS from a Commodore 64 or 128 terminal in VICE, or browse archived
 web pages with a retro browser. wifitcpser runs on your computer and answers
-Hayes-style AT commands like a WiFi modem. A call opens a TCP connection
+AT commands like a classic Hayes modem, or like one of three real WiFi modems. A call opens a TCP connection
 using your computer’s network.
 
 You can keep a phonebook of favorite boards, connect to Telnet or TLS
 services, and switch between ASCII and PETSCII output. The simulated WiFi
 networks let you try the connection commands of a Zimodem-style card or
-WiFi SIXFOUR (`c64wifi2021`) without programming any hardware.
+WiFi SIXFOUR (build 20160621182048) without programming any hardware.
+
+| `--profile` | What it is |
+| --- | --- |
+| `generic` (default) | A classic Hayes AT modem. Not a card: no firmware is copied. A few commands are added for the network: WiFi simulation (`ATW`), secure calls (`ATDS`), a phonebook |
+| `zimodem` | Zimodem 4.0.3 on an ESP8266 |
+| `ultimate64` | The modem in an Ultimate 64 or Ultimate-II |
+| `sixfour` | A WiFi SIXFOUR card, build 20160621182048 |
 
 ## Requirements
 

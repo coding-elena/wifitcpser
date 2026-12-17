@@ -8,7 +8,7 @@ def modem(profile='generic', **kw):
 
 class Profiles(unittest.TestCase):
     def test_defaults(self):
-        for name,rx,tx,baud,loss,s10,eol in [('generic',8192,8192,1200,'drain',14,b'\r\n'),('zimodem',4095,4096,1200,'drain',None,b'\r\n'),('ultimate64',512,2048,38400,'eof',None,b'\r')]:
+        for name,rx,tx,baud,loss,s10,eol in [('generic',8192,8192,1200,'drain',14,b'\r\n'),('zimodem',4095,4096,1200,'drain',None,b'\r\n'),('ultimate64',512,2048,38400,'eof',14,b'\r')]:
             m=modem(name)
             self.assertEqual((m.rx_buffer,m.tx_buffer,m.baud,m.carrier_loss,m.s_registers.get(10),m.line_end),(rx,tx,baud,loss,s10,eol))
     def test_override_reset(self):
@@ -21,7 +21,7 @@ class Profiles(unittest.TestCase):
         m.throttle.queue.clear(); m.check_carrier_loss(time.monotonic())
         self.assertIsNone(m.eof_at); self.assertIn(b'NO CARRIER',m.throttle.queue)
     def test_eof_order(self):
-        m=modem('ultimate64'); a,b=socket.socketpair()
+        m=modem('ultimate64',dcd='call'); a,b=socket.socketpair()
         try:
             m.remote=a; m.client=b; m.dcd=True; m.throttle.queue.extend(b'abc'); m.xon=False
             from wifitcpser import FCT_NORMAL

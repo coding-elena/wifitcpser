@@ -30,7 +30,7 @@ The default settings are:
 | `--ssid` | none | Start already connected to this simulated SSID |
 | `-n` | none | Phonebook file or command-line entry |
 | `--timeout` | `5.0` | TCP connection timeout in seconds |
-| `--telnet` | `auto` | Telnet handling: `auto`, `on`, or `off` |
+| `--telnet` | `auto` | Telnet handling: `auto` (as the profile does), `on`, or `off` |
 | `--verify-tls` | off | Check certificates on `ATDS` calls |
 | `--trace` | none | Append raw remote-stream bytes to a file |
 | `--log` | off | Print commands, replies, and IP232 control events |
@@ -38,12 +38,16 @@ The default settings are:
 | `--proxy HOST:PORT` | off | Transparent HTTP proxy for ordinary port 80 calls; phonebook and TLS bypass it |
 | `--ip232` | on | Enable TCPSER-style IP232 on the serial connection |
 | `--no-ip232` | off | Use raw TCP instead of IP232 |
-| `--profile NAME` | generic | Select generic, zimodem or ultimate64 |
+| `--profile NAME` | generic | `generic`: a classic Hayes AT modem, not a card. `zimodem`, `ultimate64`, `sixfour`: that WiFi modem |
+| `--listen PORT` | `6400` | sixfour: port for incoming calls, `0` for none |
+| `--listen-bind ADDRESS` | `127.0.0.1` | sixfour: address for incoming calls (`0.0.0.0` lets your network call) |
+| `--wrong-speed MODE` | off | sixfour: answer `garbage` or stay `silent` until `AT$SB=` sets a speed |
 | `--rx-buffer BYTES` | profile | Pause server reads at this threshold (minimum 8) |
 | `--tx-buffer BYTES` | profile | Limit queued output to the server (minimum 8) |
 | `--carrier-loss MODE` | profile | Start the carrier delay at EOF (eof) or after draining (drain) |
 | `--drain-timeout SEC` | off | Limit total drain time while preserving queued bytes |
 | `--drain-idle-timeout SEC` | off | Discard unsent call data after a pause in payload writes |
+| `--dcd MODE` | profile | DCD `always` on (ultimate64) or during a `call` (the others) |
 | `--s10 N` | profile | Set carrier delay in tenths of a second, 0–255 |
 | `--eol MODE` | profile | Choose cr or crlf for modem replies |
 
@@ -74,11 +78,19 @@ client receives `BUSY`.
 
 ### Modem profiles and overrides
 
+`generic`, the default, is not a card. It emulates a classic Hayes AT modem:
+`ATD`, `ATH`, `ATO`, `ATZ`, `+++` with guard times, S registers, and the usual
+result codes. Added to that are commands a Hayes modem never had, for the
+network: simulated WiFi (`ATW`), secure calls (`ATDS`), a phonebook and
+PETSCII messages. The other three profiles copy the firmware of a real WiFi
+modem (section 8a).
+
 | Profile | RX threshold | TX queue | Baud | Carrier loss | S10 | EOL |
 | --- | ---: | ---: | ---: | --- | --- | --- |
 | generic (default) | 8192 | 8192 | 1200 | drain | 14 | CRLF |
 | zimodem | 4095 | 4096 | 1200 | drain | disabled | CRLF |
 | ultimate64 | 512 | 2048 | 38400 | eof | disabled | CR |
+| sixfour | 8192 | 8192 | 300 | drain | disabled | CRLF |
 
 
 RX and TX values are bytes. Select a profile with `--profile` and override
@@ -91,8 +103,9 @@ RX is a remote-read threshold, not a hard cap on all output; command responses
 and encoded batches can exceed it. TX overflow aborts the call rather than
 silently truncating; proxy request staging is separately bounded by the HTTP
 header limit. TLS handshake and dialing remain synchronous. TLS readiness
-edge cases and full VICE integration require further testing. Profiles share
-Hayes commands and do not emulate physical UART/ACIA FIFOs or GPIO timing.
+edge cases and full VICE integration require further testing. The commands and
+answers of the real cards are in section 8a. Profiles do not emulate physical
+UART/ACIA FIFOs or GPIO timing.
 IP232 cannot communicate RTS directly. SwiftLink is an interface, not a profile.
 
 ```bash
@@ -469,6 +482,116 @@ Successful register operations do not emit a separate `OK` in this version.
 `ATZ` and `AT&F` reset S10 to its configured default (14 for generic); the other listed stored registers are retained.
 
 ---
+
+## 8a. The real cards
+
+Sections 3 to 8 describe `generic`, which is a classic Hayes AT modem and not a
+card. The other profiles
+answer as the source of their firmware does. Commands that are not listed here
+give what the firmware gives for an unknown one.
+
+A real card is switched on with the computer, so it says what it says at
+power-on only once, when the emulator's first serial client connects; later
+clients find it already on.
+
+### zimodem: Zimodem 4.0.3 on an ESP8266
+
+Source: [bozimmerman/Zimodem](https://github.com/bozimmerman/Zimodem). The
+differences from `generic`:
+
+| | Zimodem |
+| --- | --- |
+| Answers | No empty line before them: `OK` and a line end |
+| `ATDT`, `ATDP`... | The letters of `,EXPRTS+` right after `ATD` are always modifiers, so quote the host: `ATDTretro.example.org` dials `o.example.org` |
+| Telnet | Only when dialled with `T`, on any port, and unless `S62=0`. Options are refused, except the terminal type |
+| Call up | `CONNECT` and the connection's number, counted from 1; with `S41=1` the speed |
+| Dial failed, or no Wi-Fi | `NO ANSWER` |
+| `+++` | 0.9 s of silence on both sides; the host gets it too. In command mode it hangs up |
+| Data during a call in command mode | Shown in packets: `[ number length checksum ]` |
+| `ATO` | `OK` (`CONNECT` with `S0=0`); without a call `ERROR` |
+| `ATH0` without a call | `ERROR` (`ATH` is `OK`) |
+| `ATW`, `ATW0`, `ATWn` | List the networks: `HOME (-55)*` |
+| `ATW"SSID,PASSWORD"` | `OK` or `ERROR`, no messages. `AT$SSID=`, `AT$PASS=` and `ATC` do the same |
+| `AT&W`, `AT&L`, `AT&F` | Save, load, forget the settings (kept until the emulator ends) |
+| `AT&D`, `AT&C` | Packet delimiters; `ERROR`. DTR is ignored, unless `S63=2` |
+| `ATBn` | Sets the speed (the output pacing) |
+| `ATP` | Phonebook: list, `ATP"5=host:port,note"`, `ATP"5=DELETE"` |
+| `ATI0`-`ATI6`, `ATI9` | Banner, settings, IP, SSID, version, all settings, MAC, SSID |
+| A line without `AT` | No answer |
+
+Not simulated (they give `ERROR`): more than one connection, packet
+connections and commands (`ATC`, `ATT`, `ATL`), listeners (`ATA` with a port),
+`AT&G`, `AT&H`, `AT&O`, `AT&T`, `AT&U`, `AT&Y`, `AT+` commands, `ATI7`, `ATI8`.
+
+### ultimate64: Ultimate 64 and Ultimate-II
+
+Source: [GideonZ/1541ultimate](https://github.com/GideonZ/1541ultimate),
+`software/io/acia/modem.cc`.
+
+- Commands: `A D E H I M O S V Z ? =` and nothing else. No spaces between them.
+  One answer for the line, the last command's. What comes before `AT` is skipped.
+- Answers are `CR text CR`, or the number with `ATV0`. `ATI` answers only its text.
+- `ATDT host:port`: the default port is **80**; no quotes. `CONNECT`;
+  `NO ANSWER` if the name is unknown, `NO CARRIER` if the host doesn't answer.
+- A call that ends, for any reason, gives `NO CARRIER`: after `ATH`, `OK` and
+  `NO CARRIER`. `ATZ` hangs up and resets the registers.
+- `+++` needs no silence before it, S12 after it, and the host gets it too.
+  Data goes on arriving in command mode.
+- Registers S0-S15. `ATS?` answers the value without `OK`.
+- DTR off hangs up and forgets a half-typed command.
+- DCD is always on, the Ultimate's default setting; `--dcd call` is its
+  "Active when connected".
+
+Not simulated: incoming calls (port 3000).
+
+### sixfour: WiFi SIXFOUR, build 20160621182048
+
+Source: [RolandJuno/esp8266_modem](https://github.com/RolandJuno/esp8266_modem).
+Later forks differ. One command per line.
+
+| Command | Effect |
+| --- | --- |
+| `AT?` | Help; `PRESS SPACE` waits for a space |
+| `ATI` | Wi-Fi and call status |
+| `ATDThost:port` | Dial (port 23 if none, no quotes); failed: `NO ANSWER` |
+| `ATDSn`, `AT&Zn=host:port`, `AT&Zn?` | Dial, set, show speed dial 0-9 (`-n 0=host:port` sets one, too) |
+| `ATH` | Hang up; always `NO CARRIER (hh:mm:ss)` |
+| `ATO` | Back to the call, or `ERROR` |
+| `ATA` | Answer the call that rings (`ERROR` if none does) |
+| `ATS0=0`, `ATS0=1`, `ATS0?` | Auto-answer off, on (the default), show |
+| `AT$BM=text`, `AT$BM?` | Message for callers who can't get through |
+| `AT$SSID=`, `AT$PASS=`, `ATC1`, `ATC0` | Wi-Fi name and password, join, leave. Without a password it doesn't join |
+| `ATGEThttp://host/path` | Sends the request; the answer, headers included, is a call. No https |
+| `ATNET0`, `ATNET1`, `ATNET?` | Telnet off (the default), on, show |
+| `AT$SB=n`, `AT$SB?` | Speed: 300, 1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200 |
+| `ATE`, `ATV`, `AT&K`, `AT&P` with `0`, `1`, `?` | Echo, words, RTS/CTS, pin polarity (`AT&K2` is accepted and does nothing) |
+| `ATPET=0/1/?`, `ATHEX=0/1` | Drop bit 7; echo in hexadecimal |
+| `AT&V`, `AT&W`, `ATZ`, `AT&F` | Show, save, reload, forget the settings. None of them hangs up |
+| `AT$SP=n`, `AT$RB`, `ATIP?` | Port for calls (after `AT&W` and a restart), restart, address |
+
+**Power-on.** The card says nothing until it gets a RETURN; what came before it
+is lost. Then its banner, the attempt to join the Wi-Fi (`--ssid`, or the saved
+one) and `OK`.
+
+**Calls.** `+++` needs no silence before it, a second after it, and the host
+gets it too. When the host hangs up, `NO CARRIER` comes at once after the last
+data; in command mode the card notices only after `ATO`. DTR does nothing: the
+card doesn't have it.
+
+**Incoming calls.** While on the Wi-Fi the card listens on port 6400 of this
+computer (`telnet 127.0.0.1 6400`). With auto-answer it says `RING address`
+and, a second later, `CONNECT 9600`. Without, it says `RING` every 6 seconds;
+after four the caller gets the busy message. So does anyone who calls during a
+call, and the machine sees nothing of that.
+
+**Speed.** `AT$SB=` with a new speed says `SWITCHING SERIAL PORT TO n IN 5
+SECONDS`, takes nothing for 5 seconds, then says `OK`. It also sets the output
+pacing, except with `-s 0`. A TCP line has no speed, so `--wrong-speed` stands
+in for a card that is set to another one than the machine: whatever it gets, it
+answers unprintable bytes (`garbage`) or nothing (`silent`). Only `AT$SB=` gets
+through, with any valid speed, and ends it.
+
+Not simulated: the card's web page. Settings are kept until the emulator ends.
 
 ## 9. Diagnostics
 
